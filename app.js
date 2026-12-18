@@ -14,7 +14,90 @@ const app = express();
 const PORT = process.env.PORT || 6307;
 const API_BASE_URL = process.env.MANGADEX_API_BASE_URL || "https://api.mangadex.org";
 const COVER_BASE_URL = process.env.COVER_BASE_URL || "https://uploads.mangadex.org/covers";
-const APP_BASE_URL = process.env.APP_BASE_URL || `http://localhost:${PORT}`;
+const CONFIGURED_APP_BASE_URL = (process.env.APP_BASE_URL || "").trim();
+const APP_BASE_URL = CONFIGURED_APP_BASE_URL.replace(/\/+$/, "");
+
+function parseHostValue(value, { allowWildcard = false } = {}) {
+    if (typeof value !== "string") return null;
+    let raw = value.trim().toLowerCase();
+    if (raw.endsWith(".")) raw = raw.slice(0, -1);
+    if (!raw || raw.length > 260 || /[\s/\\@?#\u0000-\u001f\u007f]/.test(raw)) return null;
+    if (allowWildcard && raw.startsWith("*.")) {
+        const suffix = parseHostValue(raw.slice(2));
+        if (!suffix || suffix.port) return null;
+        return { wildcard: true, hostname: `.${suffix.hostname}`, port: "", host: `*.${suffix.hostname}` };
+    }
+    const match = /^(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::(\d{1,5}))?$/.exec(raw);
+    if (!match) return null;
+    const hostname = match[1];
+    if (hostname.startsWith("[")) {
+        try {
+            if (!new URL(`http://${hostname}/`).hostname.startsWith("[")) return null;
+        } catch {
+            return null;
+        }
+    } else {
+        if (hostname.length > 253 || hostname.startsWith(".") || hostname.includes("..")) return null;
+        if (hostname.split(".").some((label) =>
+            !label || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label))) {
+            return null;
+        }
+    }
+    let port = "";
+    if (match[2] !== undefined) {
+        const number = Number(match[2]);
+        if (!Number.isInteger(number) || number < 1 || number > 65535) return null;
+        port = String(number);
+    }
+    return { wildcard: false, hostname, port, host: port ? `${hostname}:${port}` : hostname };
+}
+
+function isLoopbackHost(parsedHost) {
+    return parsedHost.hostname === "localhost" ||
+        parsedHost.hostname === "[::1]" ||
+        /^127(?:\.\d{1,3}){3}$/.test(parsedHost.hostname);
+}
+
+const TRUSTED_HOST_PATTERNS = (process.env.TRUSTED_HOSTS || "")
+    .split(",")
+    .map((entry) => parseHostValue(entry, { allowWildcard: true }))
+    .filter(Boolean);
+
+function hostMatchesPattern(parsedHost, pattern) {
+    if (pattern.wildcard) return parsedHost.hostname.endsWith(pattern.hostname);
+    if (pattern.port) return parsedHost.host === pattern.host;
+    return parsedHost.hostname === pattern.hostname;
+}
+
+function trustedRequestHost(req) {
+    const parsed = parseHostValue(req.get("host"));
+    if (!parsed) return "";
+    if (isLoopbackHost(parsed)) return parsed.host;
+    if (TRUSTED_HOST_PATTERNS.some((pattern) => hostMatchesPattern(parsed, pattern))) {
+        return parsed.host;
+    }
+    // Production must use APP_BASE_URL or TRUSTED_HOSTS. Other environments may
+    // use any well-formed Host unless TRUSTED_HOSTS is explicitly set.
+    if (process.env.NODE_ENV === "production" || TRUSTED_HOST_PATTERNS.length > 0) return "";
+    return parsed.host;
+}
+
+function requestOrigin(req) {
+    const host = trustedRequestHost(req);
+    if (!host) return "";
+    return `${req.protocol === "https" ? "https" : "http"}://${host}`;
+}
+
+function publicBaseUrl(req) {
+    if (APP_BASE_URL) return APP_BASE_URL;
+    return requestOrigin(req);
+}
+
+function publicLink(req, pathname) {
+    const baseUrl = publicBaseUrl(req);
+    return baseUrl ? `${baseUrl}${pathname}` : pathname;
+}
+
 const CONTACT_EMAIL = process.env.CONTACT_EMAIL || "ss9838157875@gmail.com";
 const CONTACT_RATE_WINDOW_MS = 15 * 60 * 1000;
 const CONTACT_RATE_MAX_PER_IP = 3;
@@ -107,7 +190,7 @@ const THEMES = [
 ];
 const MAX_CUSTOM_THEMES = 12;
 const scrypt = promisify(scryptCallback);
-const APP_URL = new URL(APP_BASE_URL);
+const APP_URL = APP_BASE_URL ? new URL(APP_BASE_URL) : null;
 const DEFAULT_CONTENT_RATINGS = ["safe", "suggestive"];
 const CONTENT_RATINGS = ["safe", "suggestive", "erotica", "pornographic"];
 const STATUSES = ["ongoing", "completed", "hiatus", "cancelled"];
@@ -204,8 +287,11 @@ if (process.env.NODE_ENV !== "production") {
 if (process.env.NODE_ENV === "production" && !process.env.SESSION_SECRET) {
     throw new Error("SESSION_SECRET must be set in production.");
 }
-if (process.env.NODE_ENV === "production" && (!process.env.APP_BASE_URL || APP_URL.protocol !== "https:")) {
-    throw new Error("A public HTTPS APP_BASE_URL must be set in production.");
+if (process.env.NODE_ENV === "production" && APP_URL && APP_URL.protocol !== "https:") {
+    throw new Error("APP_BASE_URL must use https in production.");
+}
+if (process.env.NODE_ENV === "production" && !APP_URL && TRUSTED_HOST_PATTERNS.length === 0) {
+    throw new Error("Set a public HTTPS APP_BASE_URL or TRUSTED_HOSTS in production.");
 }
 const sessionSecret = process.env.SESSION_SECRET || randomBytes(32).toString("hex");
 const dataDirectory = fileURLToPath(new URL("./data/", import.meta.url));
@@ -315,6 +401,12 @@ app.set("view engine", "ejs");
 app.set("trust proxy", parseTrustProxy(process.env.TRUST_PROXY));
 app.set("views", fileURLToPath(new URL("./views", import.meta.url)));
 app.disable("x-powered-by");
+app.use((req, res, next) => {
+    if (!APP_BASE_URL && !trustedRequestHost(req)) {
+        return res.status(400).type("text/plain").send("Invalid host header.");
+    }
+    next();
+});
 app.use((req, res, next) => {
     res.set("X-Content-Type-Options", "nosniff");
     res.set("X-Frame-Options", "DENY");
@@ -652,8 +744,8 @@ function createEmailVerificationToken(userId, email, purpose) {
     return token;
 }
 
-async function sendVerificationEmail(mailer, { email, username, token, purpose }) {
-    const verifyUrl = `${APP_BASE_URL.replace(/\/+$/, "")}/verify-email/${token}`;
+async function sendVerificationEmail(mailer, { email, username, token, purpose, baseUrl }) {
+    const verifyUrl = `${baseUrl}/verify-email/${token}`;
     const isChange = purpose === "change";
     await mailer.transporter.sendMail({
         from: mailer.from,
@@ -674,7 +766,7 @@ function getPendingEmail(userId) {
     return row?.email?.toLowerCase() || "";
 }
 
-async function sendSecurityNotice({ to, username, subject, lines }) {
+async function sendSecurityNotice({ to, username, subject, lines, baseUrl }) {
     let mailer;
     try {
         mailer = getSmtpMailer();
@@ -689,6 +781,7 @@ async function sendSecurityNotice({ to, username, subject, lines }) {
             to,
             subject,
             text: `Hello ${username},\n\n${lines.join("\n")}\n\n` +
+                (baseUrl ? `Review your account security: ${baseUrl}/settings/sessions\n\n` : "") +
                 "If you did not do this, reset your password and contact the site owner right away."
         });
     } catch (error) {
@@ -1462,7 +1555,9 @@ app.post("/register", async (req, res) => {
     if (mailer) {
         const verifyToken = createEmailVerificationToken(userId, email, "signup");
         try {
-            await sendVerificationEmail(mailer, { email, username, token: verifyToken, purpose: "signup" });
+            await sendVerificationEmail(mailer, {
+                email, username, token: verifyToken, purpose: "signup", baseUrl: publicBaseUrl(req)
+            });
         } catch (error) {
             console.error("Verification email delivery failed:", error.message);
         }
@@ -1681,7 +1776,8 @@ app.get("/verify-email/:token", async (req, res) => {
             lines: [
                 `Your MangaVerse email address was changed from ${user.email} to ${record.email.toLowerCase()}.`,
                 "Sign in with the new address from now on."
-            ]
+            ],
+            baseUrl: publicBaseUrl(req)
         });
     }
     if (req.currentUser?.id === user.id) return res.redirect("/profile?verified=1");
@@ -1714,7 +1810,8 @@ app.post("/verify-email/resend", requireAuth, async (req, res) => {
             email,
             username: req.currentUser.username,
             token,
-            purpose
+            purpose,
+            baseUrl: publicBaseUrl(req)
         });
     } catch (error) {
         db.prepare("DELETE FROM email_verification_tokens WHERE user_id = ?").run(req.currentUser.id);
@@ -1851,7 +1948,7 @@ app.post("/forgot-password", async (req, res) => {
                 INSERT INTO password_reset_tokens (token_hash, user_id, expires_at, created_at)
                 VALUES (?, ?, ?, ?)
             `).run(tokenHash, user.id, now + PASSWORD_RESET_TTL_MS, now);
-            const resetUrl = `${APP_BASE_URL.replace(/\/+$/, "")}/reset-password/${token}`;
+            const resetUrl = publicLink(req, `/reset-password/${token}`);
             try {
                 await mailer.transporter.sendMail({
                     from: mailer.from,
@@ -1949,7 +2046,8 @@ app.post("/reset-password/:token", async (req, res) => {
             to: resetUser.email,
             username: resetUser.username,
             subject: "Your MangaVerse password was reset",
-            lines: ["Your MangaVerse password was reset and all signed-in devices were signed out."]
+            lines: ["Your MangaVerse password was reset and all signed-in devices were signed out."],
+            baseUrl: publicBaseUrl(req)
         });
     }
 
@@ -2255,7 +2353,9 @@ app.post("/profile", requireAuth, async (req, res) => {
     recordRateLimit("profile-email", String(req.currentUser.id));
     const verifyToken = createEmailVerificationToken(req.currentUser.id, email, "change");
     try {
-        await sendVerificationEmail(mailer, { email, username, token: verifyToken, purpose: "change" });
+        await sendVerificationEmail(mailer, {
+            email, username, token: verifyToken, purpose: "change", baseUrl: publicBaseUrl(req)
+        });
     } catch (error) {
         db.prepare("DELETE FROM email_verification_tokens WHERE user_id = ?").run(req.currentUser.id);
         console.error("Email change verification delivery failed:", error.message);
@@ -2403,7 +2503,8 @@ app.post("/profile/password", requireAuth, async (req, res) => {
         to: req.currentUser.email,
         username: req.currentUser.username,
         subject: "Your MangaVerse password was changed",
-        lines: ["Your MangaVerse password was changed. All other signed-in devices were signed out."]
+        lines: ["Your MangaVerse password was changed. All other signed-in devices were signed out."],
+        baseUrl: publicBaseUrl(req)
     });
     res.redirect("/profile?password=1");
 });

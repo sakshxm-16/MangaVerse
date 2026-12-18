@@ -44,7 +44,8 @@ Create a local environment file as `.env`.
 | Variable | Purpose |
 | --- | --- |
 | `PORT` | Optional server port; defaults to `6307`. |
-| `APP_BASE_URL` | Base URL used when generating links such as password-reset links. Defaults to the local server URL. |
+| `APP_BASE_URL` | Optional public base URL for links in reset, verification, and security emails. When set in production, it overrides the request origin. When unset, links use the current request origin. |
+| `TRUSTED_HOSTS` | Optional comma-separated hostnames (wildcard subdomains such as `*.example.com` are allowed) that may be used for links from the request origin. Loopback hosts are always trusted. Required in production when `APP_BASE_URL` is unset. |
 | `SESSION_SECRET` | Secret used to sign session-related tokens. Required in production. |
 | `TRUST_PROXY` | Number of reverse proxies in front of the app, or a proxy address list such as `loopback`. Leave it unset when clients connect directly, so `X-Forwarded-For` is ignored. Set it to `1` behind one reverse proxy. |
 | `DATABASE_PATH` | Optional SQLite database path; defaults to `data/mangaverse.sqlite`. |
@@ -56,7 +57,7 @@ Create a local environment file as `.env`.
 | `COVER_CACHE_MAX_MB` | Maximum disk space for cached cover images in MB; defaults to `200`. Set to `0` to turn the cache off. |
 | `SESSION_CLEANUP_INTERVAL_MS` | How often expired sessions and tokens are removed; defaults to one hour. |
 
-Email delivery is unavailable until SMTP is configured. For production, set a strong `SESSION_SECRET` and a public HTTPS `APP_BASE_URL`.
+Email delivery is unavailable until SMTP is configured. For production, set a strong `SESSION_SECRET` and either a public HTTPS `APP_BASE_URL` or `TRUSTED_HOSTS`.
 
 Then start the app:
 
@@ -105,6 +106,7 @@ These settings add protection from outside attacks:
 - Rate limits apply to sign-in, registration, email resend, password reset, the contact form, wrong current-password checks, profile picture uploads, sync saves, public catalog pages, MangaDex API lookup, and cover images.
 - Edit forms use a CSRF token. The token cookie is `HttpOnly`, and multipart uploads are checked for a same-origin request before the body is parsed.
 - In production, cookies use the `__Host-` prefix and the `Secure` flag. The app also sends HSTS and `upgrade-insecure-requests`.
+- Email links use `APP_BASE_URL` when it is set. Without it, links use the request origin only for trusted hosts, so a spoofed `Host` header cannot change where a reset or verification link points. In production, requests with an untrusted host are rejected when `APP_BASE_URL` is unset.
 - Oversized or unreadable request bodies return `413` or `400` instead of `500`.
 - Redirect targets reject control characters, and external chapter links accept only `http` and `https` addresses.
 - Cover images must match the expected file signature, and the server sets the content type from the file extension.
@@ -116,7 +118,7 @@ The app is ready to run on a host that keeps the SQLite database file. Before yo
 
 1. Set `NODE_ENV=production`. Without it, Secure cookies, the `__Host-` prefix, HSTS, the HTTPS check, and `upgrade-insecure-requests` are off.
 2. Set a long random `SESSION_SECRET`.
-3. Set `APP_BASE_URL` to your public `https://` address.
+3. Set `APP_BASE_URL` to your public `https://` address, or leave it unset and set `TRUSTED_HOSTS` to your public hostnames so links follow the current request host.
 4. Set `TRUST_PROXY=1` when one reverse proxy sits in front of the app. Leave it unset when clients connect directly. A wrong value lets clients spoof their IP address and bypass rate limits.
 5. Set the `SMTP_*` values so verification, reset, and security notice emails can be sent.
 6. Keep `data/` on a disk that survives restarts, and run `npm run backup` on a schedule. Follow the backup notes above.

@@ -1015,6 +1015,138 @@ test("expired sessions are cleaned up on a schedule", async () => {
     }
 });
 
+function rawRequest(baseUrl, pathname, { method = "GET", headers = {}, body } = {}) {
+    const url = new URL(baseUrl);
+    return new Promise((resolve, reject) => {
+        const req = http.request({
+            hostname: url.hostname,
+            port: url.port,
+            path: pathname,
+            method,
+            headers
+        }, (res) => {
+            let text = "";
+            res.setEncoding("utf8");
+            res.on("data", (chunk) => { text += chunk; });
+            res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, text }));
+        });
+        req.on("error", reject);
+        if (body) req.write(body);
+        req.end();
+    });
+}
+
+async function forgotPasswordWithHost(baseUrl, host, email) {
+    const client = new TestClient(baseUrl);
+    const { csrf } = await client.getPage("/forgot-password");
+    const cookie = [...client.cookies.entries()]
+        .map(([name, value]) => `${name}=${value}`).join("; ");
+    const body = new URLSearchParams({ _csrf: csrf, email }).toString();
+    return rawRequest(baseUrl, "/forgot-password", {
+        method: "POST",
+        headers: {
+            Host: host,
+            Cookie: cookie,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Content-Length": Buffer.byteLength(body)
+        },
+        body
+    });
+}
+
+function latestMailTo(messages, email) {
+    return [...messages].reverse().find((message) =>
+        message.to.join(" ").includes(email));
+}
+
+test("email links use the trusted request origin when APP_BASE_URL is unset", async () => {
+    const dynamicApp = await startApp({
+        APP_BASE_URL: "",
+        TRUSTED_HOSTS: "preview.example.test,*.tunnel.test",
+        SMTP_HOST: "127.0.0.1",
+        SMTP_PORT: String(smtp.port),
+        SMTP_SECURE: "false",
+        SMTP_FROM: "MangaVerse <noreply@example.com>"
+    });
+    try {
+        const client = new TestClient(dynamicApp.baseUrl);
+        assert.equal((await register(client, {
+            username: "origin", email: "origin@example.com", ip: "198.51.100.120"
+        })).status, 302);
+        const signupMail = latestMailTo(smtp.messages, "origin@example.com");
+        assert.match(decodeMailBody(signupMail.body),
+            new RegExp(`${dynamicApp.baseUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/verify-email/`));
+
+        const before = smtp.messages.length;
+        const preview = await forgotPasswordWithHost(dynamicApp.baseUrl, "preview.example.test", "origin@example.com");
+        assert.equal(preview.status, 200);
+        assert.equal(smtp.messages.length, before + 1);
+        const previewMail = latestMailTo(smtp.messages, "origin@example.com");
+        assert.match(decodeMailBody(previewMail.body), /http:\/\/preview\.example\.test\/reset-password\//);
+
+        const wildClient = new TestClient(dynamicApp.baseUrl);
+        assert.equal((await register(wildClient, {
+            username: "wild", email: "wild@example.com", ip: "198.51.100.122"
+        })).status, 302);
+        const beforeSubdomain = smtp.messages.length;
+        const subdomain = await forgotPasswordWithHost(dynamicApp.baseUrl, "sub.tunnel.test", "wild@example.com");
+        assert.equal(subdomain.status, 200);
+        assert.equal(smtp.messages.length, beforeSubdomain + 1);
+        assert.match(decodeMailBody(latestMailTo(smtp.messages, "wild@example.com").body),
+            /http:\/\/sub\.tunnel\.test\/reset-password\//);
+
+        const beforeSpoof = smtp.messages.length;
+        const spoofed = await forgotPasswordWithHost(dynamicApp.baseUrl, "evil.example", "origin@example.com");
+        assert.equal(spoofed.status, 400);
+        assert.equal(smtp.messages.length, beforeSpoof, "a spoofed Host header does not send a link");
+    } finally {
+        await dynamicApp.stop();
+    }
+});
+
+test("APP_BASE_URL overrides the request origin and ignores spoofed Host headers", async () => {
+    const fixedApp = await startApp({
+        APP_BASE_URL: "https://app.example.test",
+        SMTP_HOST: "127.0.0.1",
+        SMTP_PORT: String(smtp.port),
+        SMTP_SECURE: "false",
+        SMTP_FROM: "MangaVerse <noreply@example.com>"
+    });
+    try {
+        const client = new TestClient(fixedApp.baseUrl);
+        assert.equal((await register(client, {
+            username: "override", email: "override@example.com", ip: "198.51.100.121"
+        })).status, 302);
+        assert.match(decodeMailBody(latestMailTo(smtp.messages, "override@example.com").body),
+            /https:\/\/app\.example\.test\/verify-email\//);
+
+        const before = smtp.messages.length;
+        const sent = await forgotPasswordWithHost(fixedApp.baseUrl, "evil.example", "override@example.com");
+        assert.equal(sent.status, 200);
+        assert.equal(smtp.messages.length, before + 1);
+        const resetBody = decodeMailBody(latestMailTo(smtp.messages, "override@example.com").body);
+        assert.match(resetBody, /https:\/\/app\.example\.test\/reset-password\//);
+        assert.doesNotMatch(resetBody, /evil\.example/);
+
+        const resetPath = resetBody.match(/https:\/\/app\.example\.test(\/reset-password\/[A-Za-z0-9_-]{43})/)[1];
+        const page = await client.getPage(resetPath);
+        assert.equal(page.res.status, 200);
+        const reset = await client.request(resetPath, {
+            method: "POST",
+            form: {
+                _csrf: page.csrf,
+                password: "newpassword123",
+                passwordConfirmation: "newpassword123"
+            }
+        });
+        assert.equal(reset.status, 302);
+        const noticeBody = decodeMailBody(latestMailTo(smtp.messages, "override@example.com").body);
+        assert.match(noticeBody, /https:\/\/app\.example\.test\/settings\/sessions/);
+    } finally {
+        await fixedApp.stop();
+    }
+});
+
 test("cover images are served from the bounded cache", async () => {
     const image = Buffer.concat([
         Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),

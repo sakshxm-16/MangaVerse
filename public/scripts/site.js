@@ -370,6 +370,15 @@ const headerSearchInput = headerSearch?.querySelector("input");
 const quickSearch = document.querySelector("[data-quick-search]");
 const quickSearchToggle = document.querySelector("[data-quick-search-toggle]");
 const quickSearchMenu = document.querySelector("[data-quick-search-menu]");
+const mobileMenu = document.querySelector("[data-mobile-nav]");
+const mobileMenuToggle = document.querySelector("[data-mobile-menu-toggle]");
+
+function setMobileMenu(open) {
+    if (!mobileMenu || !mobileMenuToggle) return;
+    mobileMenu.hidden = !open;
+    mobileMenuToggle.setAttribute("aria-expanded", String(open));
+    mobileMenuToggle.setAttribute("aria-label", open ? "Close menu" : "Open menu");
+}
 const browseForm = document.querySelector("[data-browse-form]");
 const filterCount = document.querySelector("[data-filter-count]");
 
@@ -381,6 +390,17 @@ document.addEventListener("click", (event) => {
         quickSearchMenu.hidden = true;
         quickSearchToggle?.setAttribute("aria-expanded", "false");
     }
+    if (mobileMenu && mobileMenuToggle && !mobileMenu.hidden &&
+        !mobileMenu.contains(event.target) && !mobileMenuToggle.contains(event.target)) {
+        setMobileMenu(false);
+    }
+});
+
+mobileMenu?.addEventListener("click", (event) => {
+    if (event.target instanceof Element && event.target.closest("a")) setMobileMenu(false);
+});
+window.matchMedia?.("(max-width: 1024px)").addEventListener?.("change", (event) => {
+    if (!event.matches) setMobileMenu(false);
 });
 
 function syncBrowseFilterCount() {
@@ -415,6 +435,10 @@ document.addEventListener("keydown", (event) => {
         return;
     }
     if (event.key !== "Escape") return;
+    if (mobileMenu && !mobileMenu.hidden) {
+        setMobileMenu(false);
+        mobileMenuToggle?.focus();
+    }
     if (quickSearchMenu && !quickSearchMenu.hidden) {
         quickSearchMenu.hidden = true;
         quickSearchToggle?.setAttribute("aria-expanded", "false");
@@ -1197,6 +1221,18 @@ document.addEventListener("click", (event) => {
     const notificationLink = event.target.closest("[data-notification-id]");
     if (notificationLink) setNotificationRead(notificationLink.dataset.notificationId);
 
+    const mobileMenuButton = event.target.closest("[data-mobile-menu-toggle]");
+    if (mobileMenuButton && mobileMenu) {
+        const open = mobileMenu.hidden;
+        setMobileMenu(open);
+        if (open) {
+            if (quickSearchMenu) quickSearchMenu.hidden = true;
+            quickSearchToggle?.setAttribute("aria-expanded", "false");
+            headerMenus.forEach((menu) => { menu.open = false; });
+        }
+        return;
+    }
+
     const quickSearchButton = event.target.closest("[data-quick-search-toggle]");
     if (quickSearchButton && quickSearchMenu) {
         quickSearchMenu.hidden = !quickSearchMenu.hidden;
@@ -1566,7 +1602,7 @@ if (reader) {
 
     document.addEventListener("pointerdown", (event) => {
         if (event.button !== 0 || !(event.target instanceof Element)) return;
-        const target = event.target.closest(".button, .account-link, .filter-toggle, .row-arrow, .quick-search-trigger, .header-icon-link, .bookmark-folder-tab, .catalog-tabs a");
+        const target = event.target.closest(".button, .account-link, .filter-toggle, .row-arrow, .quick-search-trigger, .header-icon-link, .mobile-menu-toggle, .bookmark-folder-tab, .catalog-tabs a");
         if (!target || reduceMotion) return;
         const rect = target.getBoundingClientRect();
         const size = Math.max(rect.width, rect.height) * 1.15;
