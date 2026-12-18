@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="<%= activeTheme.background %>">
+    <meta name="csrf-token" content="<%= csrfToken %>">
     <title><%= pageTitle %> · MangaVerse</title>
     <link rel="icon" type="image/svg+xml" href="/favicon/<%= activeTheme.accent.slice(1) %>.svg">
     <link rel="preconnect" href="https://uploads.mangadex.org">
@@ -11,9 +12,31 @@
     <script src="/scripts/site.js" defer></script>
 </head>
 <body data-authenticated="<%= Boolean(currentUser) %>" data-muted-notification-folders="<%= JSON.stringify(userPreferences.mutedNotificationFolders) %>">
+    <% if (currentUser && !currentUser.emailVerified) { %>
+        <div class="verify-banner" role="status">
+            <p>Please verify your email address. Check your inbox for the link.</p>
+            <a href="/profile">Go to profile</a>
+        </div>
+    <% } %>
     <header class="site-header">
         <div class="header-inner">
-            <a class="brand" href="/" aria-label="MangaVerse home"><span class="brand-mark">M</span><span>Manga<span class="brand-accent">Verse</span></span></a>
+            <div class="header-left">
+                <a class="brand" href="/" aria-label="MangaVerse home"><span class="brand-mark">M</span><span>Manga<span class="brand-accent">Verse</span></span></a>
+                <nav class="site-nav" aria-label="Main">
+                    <% const currentPath = locals.currentPath || ""; %>
+                    <% const isHome = currentPath === "/"; %>
+                    <% const isBrowse = currentPath.startsWith("/browse") || currentPath.startsWith("/title"); %>
+                    <% const isBookmarks = currentPath.startsWith("/bookmarks"); %>
+                    <% const isContinue = currentPath.startsWith("/continue-reading"); %>
+                    <a href="/" class="<%= isHome ? 'is-active' : '' %>" aria-current="<%= isHome ? 'page' : 'false' %>">Home</a>
+                    <a href="/browse" class="<%= isBrowse ? 'is-active' : '' %>" aria-current="<%= isBrowse ? 'page' : 'false' %>">Browse</a>
+                    <a href="/browse?sort=latestUploadedChapter">New &amp; Popular</a>
+                    <% if (currentUser) { %>
+                        <a href="/bookmarks" class="<%= isBookmarks ? 'is-active' : '' %>" aria-current="<%= isBookmarks ? 'page' : 'false' %>">My List</a>
+                        <a href="/continue-reading" class="<%= isContinue ? 'is-active' : '' %>" aria-current="<%= isContinue ? 'page' : 'false' %>">Continue Reading</a>
+                    <% } %>
+                </nav>
+            </div>
             <div class="header-search-area" data-header-search>
                 <form class="search-form" action="/browse" method="get" role="search">
                     <label class="sr-only" for="site-search">Search manga</label>

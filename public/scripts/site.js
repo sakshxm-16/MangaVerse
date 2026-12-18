@@ -19,6 +19,109 @@ let activeBookmarkSort = "recently-added";
 let activeBookmarkView = "grid";
 let bookmarkManga = [];
 let bookmarkLoadError = "";
+const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute("content") || "";
+let syncTimer = null;
+let syncInFlight = false;
+let syncAgain = false;
+let syncVersion = 0;
+let syncConflict = false;
+
+function collectSyncState() {
+    return {
+        customFolders: getCustomFolders(),
+        library: getLibrary(),
+        history: getReadingHistory(),
+        progress: getReadingProgress(),
+        notifications: getNotifications(),
+        snapshots: getChapterSnapshots()
+    };
+}
+
+function applySyncState(state) {
+    const write = (key, value) => {
+        try {
+            localStorage.setItem(key, JSON.stringify(value));
+        } catch (error) {
+            console.error("Could not apply synced account data:", error);
+        }
+    };
+    write(CUSTOM_FOLDERS_KEY, Array.isArray(state.customFolders) ? state.customFolders : []);
+    write(LIBRARY_KEY, Array.isArray(state.library) ? state.library : []);
+    write(READING_HISTORY_KEY, Array.isArray(state.history) ? state.history : []);
+    write(READING_PROGRESS_KEY, state.progress && typeof state.progress === "object" ? state.progress : {});
+    write(NOTIFICATIONS_KEY, Array.isArray(state.notifications) ? state.notifications : []);
+    write(CHAPTER_SNAPSHOTS_KEY, state.snapshots && typeof state.snapshots === "object" ? state.snapshots : {});
+}
+
+function hasLocalState() {
+    return [LIBRARY_KEY, CUSTOM_FOLDERS_KEY, READING_HISTORY_KEY, READING_PROGRESS_KEY,
+        NOTIFICATIONS_KEY, CHAPTER_SNAPSHOTS_KEY].some((key) => {
+        try {
+            const raw = localStorage.getItem(key);
+            return raw && raw !== "[]" && raw !== "{}";
+        } catch (error) {
+            return false;
+        }
+    });
+}
+
+function scheduleSync() {
+    if (!isAuthenticated) return;
+    window.clearTimeout(syncTimer);
+    syncTimer = window.setTimeout(pushSyncState, 250);
+}
+
+async function pushSyncState() {
+    if (!isAuthenticated || syncConflict) return;
+    if (syncInFlight) {
+        syncAgain = true;
+        return;
+    }
+    syncInFlight = true;
+    try {
+        const response = await fetch("/api/sync", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "X-CSRF-Token": csrfToken
+            },
+            body: JSON.stringify({ version: syncVersion, state: collectSyncState() })
+        });
+        if (response.status === 409) {
+            syncConflict = true;
+            showNotice("Your account data changed in another browser. Reload the page to get the latest data before you sync again.");
+            return;
+        }
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const result = await response.json();
+        if (Number.isInteger(result.version)) syncVersion = result.version;
+    } catch (error) {
+        console.error("Could not sync account data:", error);
+        showNotice("Your changes are saved in this browser, but could not sync to your account.");
+    } finally {
+        syncInFlight = false;
+        if (syncAgain) {
+            syncAgain = false;
+            scheduleSync();
+        }
+    }
+}
+
+async function loadSyncState() {
+    if (!isAuthenticated) return;
+    try {
+        const response = await fetch("/api/sync", { headers: { Accept: "application/json" } });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const result = await response.json();
+        syncVersion = Number.isInteger(result.version) ? result.version : 0;
+        syncConflict = false;
+        if (result.state) applySyncState(result.state);
+        else if (hasLocalState()) await pushSyncState();
+    } catch (error) {
+        console.error("Could not load account data:", error);
+        showNotice("Could not load your account data. Showing this browser's copy.");
+    }
+}
 
 function getCustomFolders() {
     try {
@@ -54,6 +157,7 @@ function getBookmarkFolders() {
 function saveCustomFolders(folders) {
     try {
         localStorage.setItem(CUSTOM_FOLDERS_KEY, JSON.stringify(folders));
+        scheduleSync();
         return true;
     } catch (error) {
         console.error("Could not save bookmark folders:", error);
@@ -103,6 +207,7 @@ function getLibrary() {
 function saveLibrary(items) {
     try {
         localStorage.setItem(LIBRARY_KEY, JSON.stringify(items));
+        scheduleSync();
         return true;
     } catch (error) {
         console.error("Could not save the manga library:", error);
@@ -141,6 +246,7 @@ function getReadingHistory() {
 function saveReadingHistory(items) {
     try {
         localStorage.setItem(READING_HISTORY_KEY, JSON.stringify(items));
+        scheduleSync();
         return true;
     } catch (error) {
         console.error("Could not save reading history:", error);
@@ -165,6 +271,7 @@ function getReadingProgress() {
 function saveReadingProgress(progress) {
     try {
         localStorage.setItem(READING_PROGRESS_KEY, JSON.stringify(progress));
+        scheduleSync();
         return true;
     } catch (error) {
         console.error("Could not save reading progress:", error);
@@ -736,6 +843,7 @@ function renderBookmarkNotificationSettings() {
 function saveNotifications(items) {
     try {
         localStorage.setItem(NOTIFICATIONS_KEY, JSON.stringify(items.slice(0, MAX_NOTIFICATIONS)));
+        scheduleSync();
         return true;
     } catch (error) {
         console.error("Could not save notifications:", error);
@@ -760,6 +868,7 @@ function getChapterSnapshots() {
 function saveChapterSnapshots(snapshots) {
     try {
         localStorage.setItem(CHAPTER_SNAPSHOTS_KEY, JSON.stringify(snapshots));
+        scheduleSync();
         return true;
     } catch (error) {
         console.error("Could not save bookmarked chapter snapshots:", error);
@@ -1292,19 +1401,23 @@ document.querySelector("[data-folder-add-form]")?.addEventListener("submit", (ev
     addCustomFolder(input.value);
 });
 
-const initialLibrary = getLibrary();
-updateLibraryCount(initialLibrary);
-syncBookmarkButtons(initialLibrary);
-renderNotifications();
-renderBookmarkControls();
-renderBookmarkNotificationSettings();
-renderLibrary();
-document.querySelector("[data-bookmark-filter]")?.addEventListener("input", renderLibraryResults);
-recordCurrentChapter(document.querySelector("[data-reader]"));
-updateStartReadingLink();
-renderContinueReading();
-renderHomeBookmarkUpdates();
-checkBookmarkedChapterNotifications();
+async function initLibraryState() {
+    await loadSyncState();
+    const initialLibrary = getLibrary();
+    updateLibraryCount(initialLibrary);
+    syncBookmarkButtons(initialLibrary);
+    renderNotifications();
+    renderBookmarkControls();
+    renderBookmarkNotificationSettings();
+    renderLibrary();
+    document.querySelector("[data-bookmark-filter]")?.addEventListener("input", renderLibraryResults);
+    recordCurrentChapter(document.querySelector("[data-reader]"));
+    updateStartReadingLink();
+    renderContinueReading();
+    renderHomeBookmarkUpdates();
+    checkBookmarkedChapterNotifications();
+}
+initLibraryState();
 
 const customThemeForm = document.querySelector("[data-custom-theme-form]");
 if (customThemeForm) {
@@ -1422,3 +1535,137 @@ if (reader) {
         }
     });
 }
+
+// Streaming-style motion: sticky header state, hero parallax, scroll reveal,
+// horizontal row arrows, click ripples and card press feedback.
+(function initMotionEffects() {
+    const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+    const header = document.querySelector(".site-header");
+    const hero = document.querySelector(".hero-featured");
+
+    const syncHeader = () => {
+        header?.classList.toggle("is-scrolled", window.scrollY > 12);
+    };
+    syncHeader();
+
+    let ticking = false;
+    window.addEventListener("scroll", () => {
+        if (ticking) return;
+        ticking = true;
+        window.requestAnimationFrame(() => {
+            syncHeader();
+            if (hero && !reduceMotion) {
+                const rect = hero.getBoundingClientRect();
+                if (rect.bottom > 0 && rect.top < window.innerHeight) {
+                    hero.style.setProperty("--hero-shift", `${Math.max(0, -rect.top) * 0.22}px`);
+                }
+            }
+            ticking = false;
+        });
+    }, { passive: true });
+
+    document.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0 || !(event.target instanceof Element)) return;
+        const target = event.target.closest(".button, .account-link, .filter-toggle, .row-arrow, .quick-search-trigger, .header-icon-link, .bookmark-folder-tab, .catalog-tabs a");
+        if (!target || reduceMotion) return;
+        const rect = target.getBoundingClientRect();
+        const size = Math.max(rect.width, rect.height) * 1.15;
+        const ripple = document.createElement("span");
+        ripple.className = "click-ripple";
+        ripple.setAttribute("aria-hidden", "true");
+        ripple.style.width = `${size}px`;
+        ripple.style.height = `${size}px`;
+        ripple.style.left = `${event.clientX - rect.left - size / 2}px`;
+        ripple.style.top = `${event.clientY - rect.top - size / 2}px`;
+        target.append(ripple);
+        ripple.addEventListener("animationend", () => ripple.remove());
+        window.setTimeout(() => ripple.remove(), 700);
+    });
+
+    if (!reduceMotion && "IntersectionObserver" in window) {
+        document.documentElement.classList.add("has-motion");
+        const observer = new IntersectionObserver((entries) => {
+            entries.forEach((entry) => {
+                if (!entry.isIntersecting) return;
+                entry.target.classList.add("is-revealed");
+                observer.unobserve(entry.target);
+            });
+        }, { rootMargin: "0px 0px -8% 0px", threshold: 0.08 });
+        const targets = document.querySelectorAll([
+            ".hero-copy > *",
+            ".section-heading",
+            ".browse-page-heading",
+            ".browse-form",
+            ".manga-card",
+            ".chapter-row",
+            ".title-hero",
+            ".library-heading",
+            ".settings-heading",
+            ".settings-group",
+            ".profile-card",
+            ".auth-card",
+            ".themes-heading",
+            ".theme-option",
+            ".site-footer"
+        ].join(", "));
+        targets.forEach((element, index) => {
+            element.setAttribute("data-reveal", "");
+            if (element.classList.contains("manga-card")) {
+                element.style.setProperty("--reveal-delay", `${Math.min(index % 12, 8) * 35}ms`);
+            }
+            observer.observe(element);
+        });
+    }
+
+    const shells = [...document.querySelectorAll("[data-row-shell]")];
+    const syncRow = (shell) => {
+        const track = shell.querySelector("[data-scroll-row]");
+        const prev = shell.querySelector("[data-row-prev]");
+        const next = shell.querySelector("[data-row-next]");
+        if (!track || !prev || !next) return;
+        const maxScroll = track.scrollWidth - track.clientWidth;
+        const canScroll = maxScroll > 4;
+        prev.hidden = !canScroll || track.scrollLeft <= 8;
+        next.hidden = !canScroll || track.scrollLeft >= maxScroll - 8;
+    };
+    shells.forEach((shell) => {
+        const track = shell.querySelector("[data-scroll-row]");
+        if (!track) return;
+        const scrollByPage = (direction) => {
+            track.scrollBy({
+                left: direction * Math.max(220, track.clientWidth * 0.82),
+                behavior: reduceMotion ? "auto" : "smooth"
+            });
+        };
+        shell.querySelector("[data-row-prev]")?.addEventListener("click", () => scrollByPage(-1));
+        shell.querySelector("[data-row-next]")?.addEventListener("click", () => scrollByPage(1));
+        track.addEventListener("scroll", () => syncRow(shell), { passive: true });
+        let resizeObserver = null;
+        if ("ResizeObserver" in window) {
+            resizeObserver = new ResizeObserver(() => syncRow(shell));
+            resizeObserver.observe(track);
+            [...track.children].forEach((child) => resizeObserver.observe(child));
+        }
+        if ("MutationObserver" in window) {
+            const mutationObserver = new MutationObserver(() => {
+                if (resizeObserver) {
+                    [...track.children].forEach((child) => resizeObserver.observe(child));
+                }
+                syncRow(shell);
+            });
+            mutationObserver.observe(track, { childList: true });
+        }
+        syncRow(shell);
+    });
+    window.addEventListener("resize", () => shells.forEach(syncRow));
+
+    document.addEventListener("pointerdown", (event) => {
+        if (!(event.target instanceof Element)) return;
+        event.target.closest(".manga-card, .trending-card, .bookmark-update-card")?.classList.add("is-pressed");
+    });
+    ["pointerup", "pointercancel", "pointerleave"].forEach((name) => {
+        document.addEventListener(name, () => {
+            document.querySelectorAll(".is-pressed").forEach((element) => element.classList.remove("is-pressed"));
+        });
+    });
+})();

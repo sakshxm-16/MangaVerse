@@ -1,0 +1,47 @@
+<%- include('partials/header.ejs') %>
+
+<section class="settings-page sessions-page">
+    <div class="settings-heading">
+        <div class="settings-avatar">
+            <% if (currentUser.hasProfilePicture) { %>
+                <img src="/profile/picture" alt="">
+            <% } else { %>
+                <%= currentUser.username.slice(0, 1).toUpperCase() %>
+            <% } %>
+        </div>
+        <div>
+            <p class="eyebrow">YOUR ACCOUNT</p>
+            <h1>Active sessions</h1>
+            <p>Browsers that are signed in to your account.</p>
+        </div>
+    </div>
+
+    <% if (signedOut) { %><p class="form-message form-message-success" role="status">All other browsers have been signed out.</p><% } %>
+
+    <ul class="sessions-list">
+        <% sessions.forEach((session) => { %>
+            <li class="sessions-item">
+                <div class="sessions-item-details">
+                    <strong><%= session.userAgent %></strong>
+                    <small>Signed in: <%= new Date(session.createdAt).toISOString().slice(0, 16).replace("T", " ") %> UTC</small>
+                    <small>Expires: <%= new Date(session.expiresAt).toISOString().slice(0, 16).replace("T", " ") %> UTC</small>
+                </div>
+                <% if (session.current) { %><span class="sessions-current">This device</span><% } %>
+            </li>
+        <% }) %>
+    </ul>
+
+    <% if (sessions.some((session) => !session.current)) { %>
+        <form class="sessions-sign-out-form" action="/settings/sessions/sign-out-others" method="post">
+            <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+            <button class="button button-secondary" type="submit">Sign out other devices</button>
+        </form>
+    <% } %>
+
+    <nav class="profile-actions" aria-label="Account shortcuts">
+        <a class="button button-secondary" href="/settings">Back to settings</a>
+        <a class="button button-secondary" href="/profile">Profile</a>
+    </nav>
+</section>
+
+<%- include('partials/footer.ejs') %>

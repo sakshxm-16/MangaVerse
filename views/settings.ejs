@@ -21,6 +21,11 @@
         <span>Manage themes <span aria-hidden="true">→</span></span>
     </a>
 
+    <a class="settings-theme-link" href="/settings/sessions">
+        <span><strong>Active sessions</strong><small>See where your account is signed in and sign out other browsers.</small></span>
+        <span>Manage sessions <span aria-hidden="true">→</span></span>
+    </a>
+
     <% if (saved) { %><p class="form-message form-message-success" role="status">Your settings have been saved.</p><% } %>
     <% if (typeof error !== 'undefined' && error) { %><p class="form-message form-message-error" role="alert"><%= error %></p><% } %>
 

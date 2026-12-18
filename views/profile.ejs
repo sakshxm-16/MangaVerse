@@ -23,7 +23,22 @@
                 </div>
             </div>
             <% if (saved) { %><p class="form-message form-message-success" role="status">Your profile has been updated.</p><% } %>
+            <% if (verified) { %><p class="form-message form-message-success" role="status">Your email address is verified.</p><% } %>
+            <% if (emailPending) { %><p class="form-message form-message-success" role="status">We sent a confirmation link to your new email address. Your current email stays active until you confirm it.</p><% } %>
+            <% if (verificationSent) { %><p class="form-message form-message-success" role="status">A new verification email has been sent. Check your inbox.</p><% } %>
+            <% if (verificationError) { %><p class="form-message form-message-error" role="alert"><%= verificationError %></p><% } %>
             <% if (profileError) { %><p class="form-message form-message-error" role="alert"><%= profileError %></p><% } %>
+            <% if (pendingEmail) { %>
+                <p class="form-message form-message-info" role="status">Waiting for you to confirm <strong><%= pendingEmail %></strong>. Check that inbox for the link.</p>
+            <% } else if (!emailVerified) { %>
+                <p class="form-message form-message-info" role="status">Your email address is not verified yet. Check your inbox for the confirmation link.</p>
+            <% } %>
+            <% if (!emailVerified || pendingEmail) { %>
+                <form class="resend-verification-form" action="/verify-email/resend" method="post">
+                    <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                    <button class="button button-secondary" type="submit">Resend verification email</button>
+                </form>
+            <% } %>
             <form class="account-form profile-account-form" action="/profile" method="post">
                 <input type="hidden" name="_csrf" value="<%= csrfToken %>">
                 <label>
@@ -99,6 +114,26 @@
                     <button class="button button-secondary" type="submit">Remove picture</button>
                 </form>
             <% } %>
+        </section>
+
+        <section class="profile-card profile-danger-card">
+            <div class="settings-group-heading">
+                <h2>Delete account</h2>
+                <p>This removes your account, sign-in sessions, profile picture, and synced bookmarks and history. This cannot be undone.</p>
+            </div>
+            <% if (deleteError) { %><p class="form-message form-message-error" role="alert"><%= deleteError %></p><% } %>
+            <form class="account-form" action="/profile/delete" method="post">
+                <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                <label>
+                    <span>Current password</span>
+                    <input type="password" name="currentPassword" autocomplete="current-password" required>
+                </label>
+                <label class="profile-delete-confirm">
+                    <input type="checkbox" name="confirmDelete" required>
+                    <span>I understand that my account and data will be deleted.</span>
+                </label>
+                <button class="button button-danger" type="submit">Delete my account</button>
+            </form>
         </section>
     </div>
     <nav class="profile-actions" aria-label="Profile shortcuts">

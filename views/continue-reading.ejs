@@ -9,7 +9,11 @@
         </div>
         <a class="button button-secondary" href="/bookmarks">Bookmarks</a>
     </div>
-    <div class="continue-reading-page-list" data-reading-history-page></div>
+    <div class="row-shell" data-row-shell>
+        <div class="continue-reading-page-list row-track" data-reading-history-page data-scroll-row></div>
+        <button class="row-arrow row-arrow-prev" type="button" data-row-prev aria-label="Scroll left">‹</button>
+        <button class="row-arrow row-arrow-next" type="button" data-row-next aria-label="Scroll right">›</button>
+    </div>
     <div class="empty-state" data-reading-history-page-empty hidden>
         <span class="empty-icon">◷</span>
         <h2>No chapters yet</h2>

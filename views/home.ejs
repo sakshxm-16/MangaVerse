@@ -1,11 +1,25 @@
 <%- include('partials/header.ejs') %>
 
-<section class="hero">
+<% const featured = (typeof trending !== 'undefined' && trending.length) ? trending[0] : null; %>
+<section class="hero<%= featured && featured.cover ? ' hero-featured' : '' %>">
+    <% if (featured && featured.cover) { %>
+    <div class="hero-backdrop" aria-hidden="true">
+        <img src="<%= featured.cover %>" alt="" referrerpolicy="no-referrer" fetchpriority="high">
+    </div>
+    <% } %>
     <div class="hero-copy">
-        <p class="eyebrow"><span class="live-dot"></span> YOUR NEXT FAVORITE STORY STARTS HERE</p>
+        <p class="eyebrow"><span class="live-dot"></span> FEATURED · TRENDING NOW</p>
         <h1>Find your next<br><span>great read.</span></h1>
         <p class="hero-description">Explore thousands of manga, discover new worlds, and pick up right where you left off.</p>
-        <a class="button button-primary" href="#catalog">Explore manga <span aria-hidden="true">↓</span></a>
+        <div class="hero-actions">
+            <% if (featured) { %>
+                <a class="button button-primary button-play" href="/title/<%= featured.id %>"><span class="play-icon" aria-hidden="true">▶</span> Read now</a>
+            <% } %>
+            <a class="button button-secondary" href="#catalog">Explore manga <span aria-hidden="true">↓</span></a>
+        </div>
+        <% if (featured) { %>
+            <p class="hero-featured-title">Now trending: <a href="/title/<%= featured.id %>"><%= featured.title %></a></p>
+        <% } %>
     </div>
     <div class="hero-art" aria-hidden="true">
         <div class="hero-orbit orbit-one"></div>
@@ -17,29 +31,33 @@
 </section>
 
 <% if (trending.length && userPreferences.showTrending) { %>
-<section class="trending-section" data-trending-section aria-labelledby="trending-title">
+<section class="trending-section" id="trending" data-trending-section aria-labelledby="trending-title">
     <div class="section-heading trending-heading">
         <div>
             <p class="eyebrow">TRENDING NOW</p>
-            <h2 id="trending-title">Popular this moment</h2>
+            <h2 id="trending-title">Top 10 today</h2>
         </div>
         <a class="button button-secondary" href="/browse">Explore more <span aria-hidden="true">→</span></a>
     </div>
-    <div class="trending-grid">
-        <% trending.forEach((item, index) => { %>
-            <article class="trending-card">
-                <a class="trending-cover" href="/title/<%= item.id %>" aria-label="View <%= item.title %>">
-                    <% if (item.cover) { %>
-                        <img src="<%= item.cover %>" alt="Cover of <%= item.title %>" loading="lazy" referrerpolicy="no-referrer">
-                    <% } else { %>
-                        <span class="cover-placeholder"><%= item.title.slice(0, 1) %></span>
-                    <% } %>
-                    <span class="trending-rank">#<%= index + 1 %></span>
-                </a>
-                <p class="trending-meta"><%= item.status %><% if (item.year) { %><span>·</span><%= item.year %><% } %></p>
-                <h3><a href="/title/<%= item.id %>"><%= item.title %></a></h3>
-            </article>
-        <% }) %>
+    <div class="row-shell" data-row-shell>
+        <div class="trending-grid row-track" data-scroll-row>
+            <% trending.forEach((item, index) => { %>
+                <article class="trending-card">
+                    <span class="trending-rank" aria-hidden="true"><%= index + 1 %></span>
+                    <a class="trending-cover" href="/title/<%= item.id %>" aria-label="View <%= item.title %>">
+                        <% if (item.cover) { %>
+                            <img src="<%= item.cover %>" alt="Cover of <%= item.title %>" loading="lazy" referrerpolicy="no-referrer">
+                        <% } else { %>
+                            <span class="cover-placeholder"><%= item.title.slice(0, 1) %></span>
+                        <% } %>
+                    </a>
+                    <p class="trending-meta"><%= item.status %><% if (item.year) { %><span>·</span><%= item.year %><% } %></p>
+                    <h3><a href="/title/<%= item.id %>"><%= item.title %></a></h3>
+                </article>
+            <% }) %>
+        </div>
+        <button class="row-arrow row-arrow-prev" type="button" data-row-prev aria-label="Scroll left">‹</button>
+        <button class="row-arrow row-arrow-next" type="button" data-row-next aria-label="Scroll right">›</button>
     </div>
 </section>
 <% } %>
@@ -52,7 +70,11 @@
             <h2 id="home-reading-title">Continue reading</h2>
         </div>
     </div>
-    <div class="continue-reading-grid" data-home-reading-list></div>
+    <div class="row-shell" data-row-shell>
+        <div class="continue-reading-grid row-track" data-home-reading-list data-scroll-row></div>
+        <button class="row-arrow row-arrow-prev" type="button" data-row-prev aria-label="Scroll left">‹</button>
+        <button class="row-arrow row-arrow-next" type="button" data-row-next aria-label="Scroll right">›</button>
+    </div>
 </section>
 <% } %>
 
@@ -65,7 +87,11 @@
         </div>
         <a class="button button-secondary" href="/bookmarks">All bookmarks <span aria-hidden="true">→</span></a>
     </div>
-    <div class="bookmarked-updates-grid" data-home-bookmarks-grid></div>
+    <div class="row-shell" data-row-shell>
+        <div class="bookmarked-updates-grid row-track" data-home-bookmarks-grid data-scroll-row></div>
+        <button class="row-arrow row-arrow-prev" type="button" data-row-prev aria-label="Scroll left">‹</button>
+        <button class="row-arrow row-arrow-next" type="button" data-row-next aria-label="Scroll right">›</button>
+    </div>
     <div class="empty-state compact" data-home-bookmarks-empty hidden>
         <span class="empty-icon">♡</span>
         <h3>No bookmarked titles yet</h3>

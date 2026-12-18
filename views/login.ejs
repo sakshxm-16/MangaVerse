@@ -7,6 +7,8 @@
         <p class="auth-intro">Sign in to sync your settings across sessions.</p>
         <% if (error) { %><p class="form-message form-message-error" role="alert"><%= error %></p><% } %>
         <% if (reset) { %><p class="form-message form-message-success" role="status">Your password was reset. Sign in with your new password.</p><% } %>
+        <% if (verified) { %><p class="form-message form-message-success" role="status">Your email address is verified. Sign in to continue.</p><% } %>
+        <% if (typeof deleted !== 'undefined' && deleted) { %><p class="form-message form-message-success" role="status">Your account has been deleted.</p><% } %>
         <form class="account-form" action="/login" method="post">
             <input type="hidden" name="_csrf" value="<%= csrfToken %>">
             <input type="hidden" name="next" value="<%= next %>">

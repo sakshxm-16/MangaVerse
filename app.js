@@ -7,20 +7,66 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
+import { createCoverCache } from "./lib/cover-cache.js";
 import { fileURLToPath } from "node:url";
 
 const app = express();
 const PORT = process.env.PORT || 6307;
-const API_BASE_URL = "https://api.mangadex.org";
-const COVER_BASE_URL = "https://uploads.mangadex.org/covers";
+const API_BASE_URL = process.env.MANGADEX_API_BASE_URL || "https://api.mangadex.org";
+const COVER_BASE_URL = process.env.COVER_BASE_URL || "https://uploads.mangadex.org/covers";
 const APP_BASE_URL = process.env.APP_BASE_URL || `http://localhost:${PORT}`;
 const CONTACT_EMAIL = process.env.CONTACT_EMAIL || "ss9838157875@gmail.com";
+const CONTACT_RATE_WINDOW_MS = 15 * 60 * 1000;
+const CONTACT_RATE_MAX_PER_IP = 3;
+const CONTACT_TOTAL_WINDOW_MS = 60 * 60 * 1000;
+const CONTACT_TOTAL_MAX = 20;
+const CONTACT_FORM_MIN_AGE_MS = 3000;
+const CONTACT_FORM_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 const PAGE_SIZE = 24;
 const TRENDING_SIZE = 6;
-const SESSION_COOKIE = "mangaverse_session";
-const CSRF_COOKIE = "mangaverse_csrf";
+const COOKIE_PREFIX = process.env.NODE_ENV === "production" ? "__Host-" : "";
+const SESSION_COOKIE = `${COOKIE_PREFIX}mangaverse_session`;
+const CSRF_COOKIE = `${COOKIE_PREFIX}mangaverse_csrf`;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000;
+const EMAIL_VERIFICATION_TTL_MS = 24 * 60 * 60 * 1000;
+const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_RATE_MAX_PER_IP = 10;
+const LOGIN_RATE_MAX_PER_IDENTIFIER = 5;
+const FORGOT_PASSWORD_RATE_WINDOW_MS = 15 * 60 * 1000;
+const FORGOT_PASSWORD_MAX_PER_IP = 5;
+const FORGOT_PASSWORD_MAX_PER_EMAIL = 3;
+const VERIFY_EMAIL_RESEND_WINDOW_MS = 15 * 60 * 1000;
+const VERIFY_EMAIL_RESEND_MAX = 3;
+const REGISTER_RATE_WINDOW_MS = 60 * 60 * 1000;
+const REGISTER_MAX_PER_IP = 10;
+const PROFILE_EMAIL_RATE_WINDOW_MS = 60 * 60 * 1000;
+const PROFILE_EMAIL_MAX = 5;
+const PASSWORD_CHECK_RATE_WINDOW_MS = 15 * 60 * 1000;
+const PASSWORD_CHECK_MAX = 10;
+const PUBLIC_PAGE_RATE_WINDOW_MS = 60 * 1000;
+const PUBLIC_PAGE_RATE_MAX = 120;
+const PUBLIC_API_RATE_WINDOW_MS = 60 * 1000;
+const PUBLIC_API_RATE_MAX = 120;
+const COVER_RATE_WINDOW_MS = 60 * 1000;
+const COVER_RATE_MAX = 300;
+const SYNC_WRITE_RATE_WINDOW_MS = 60 * 60 * 1000;
+const SYNC_WRITE_MAX = 60;
+const PICTURE_UPLOAD_RATE_WINDOW_MS = 15 * 60 * 1000;
+const PICTURE_UPLOAD_MAX = 10;
+const FORGOT_PASSWORD_MIN_RESPONSE_MS = 800;
+const SESSION_CLEANUP_INTERVAL_MS = Number(process.env.SESSION_CLEANUP_INTERVAL_MS) > 0
+    ? Number(process.env.SESSION_CLEANUP_INTERVAL_MS)
+    : 60 * 60 * 1000;
+const DEFAULT_COVER_CACHE_MB = 200;
+const COVER_TYPES = {
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    png: "image/png",
+    webp: "image/webp"
+};
+const API_CACHE_TTL_MS = 60 * 1000;
+const API_CACHE_MAX_ENTRIES = 300;
 const MAX_PROFILE_PICTURE_BYTES = 2 * 1024 * 1024;
 const profilePictureUpload = multer({
     storage: multer.memoryStorage(),
@@ -44,7 +90,7 @@ const DEFAULT_PREFERENCES = {
     customThemes: []
 };
 const THEMES = [
-    { id: "green-black", name: "Green Black", background: "#101115", surface: "#181a20", accent: "#c5f467" },
+    { id: "green-black", name: "Streaming Red", background: "#141414", surface: "#1b1b1b", accent: "#e50914" },
     { id: "purple-black", name: "Purple Black", background: "#100e16", surface: "#191722", accent: "#bd93f9" },
     { id: "red-black", name: "Red Black", background: "#120e10", surface: "#1d1518", accent: "#ff6b7c" },
     { id: "blue-black", name: "Blue Black", background: "#0e1118", surface: "#161b25", accent: "#69aaff" },
@@ -103,7 +149,58 @@ const api = axios.create({
     timeout: 12000,
     headers: { "User-Agent": "MangaVerse/1.0 (MangaDex API reader)" }
 });
+const apiCache = new Map();
 
+function serializeApiParams(params) {
+    if (!params) return "";
+    if (params instanceof URLSearchParams) return params.toString();
+    const search = new URLSearchParams();
+    Object.entries(params).forEach(([key, value]) => {
+        if (Array.isArray(value)) value.forEach((item) => search.append(key, item));
+        else if (value !== undefined && value !== null) search.append(key, value);
+    });
+    return search.toString();
+}
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function apiGet(url, { params, cacheTtl = API_CACHE_TTL_MS } = {}) {
+    const cacheKey = params ? `${url}?${serializeApiParams(params)}` : url;
+    if (cacheTtl > 0) {
+        const cached = apiCache.get(cacheKey);
+        if (cached && cached.expiresAt > Date.now()) return { data: cached.data };
+        if (cached) apiCache.delete(cacheKey);
+    }
+
+    let attempt = 0;
+    while (true) {
+        try {
+            const response = await api.get(url, params ? { params } : undefined);
+            if (cacheTtl > 0) {
+                apiCache.set(cacheKey, { data: response.data, expiresAt: Date.now() + cacheTtl });
+                while (apiCache.size > API_CACHE_MAX_ENTRIES) {
+                    apiCache.delete(apiCache.keys().next().value);
+                }
+            }
+            return response;
+        } catch (error) {
+            const status = error.response?.status;
+            const retryable = !error.response || status === 429 || status >= 500;
+            if (attempt >= 1 || !retryable) throw error;
+            attempt += 1;
+            const retryAfter = Number(error.response?.headers?.["retry-after"]);
+            await sleep(Number.isFinite(retryAfter) && retryAfter > 0
+                ? Math.min(retryAfter * 1000, 1000)
+                : 400);
+        }
+    }
+}
+
+if (process.env.NODE_ENV !== "production") {
+    console.warn("NODE_ENV is not production. Secure cookies, HSTS, and HTTPS checks are off.");
+}
 if (process.env.NODE_ENV === "production" && !process.env.SESSION_SECRET) {
     throw new Error("SESSION_SECRET must be set in production.");
 }
@@ -133,7 +230,9 @@ db.exec(`
     CREATE TABLE IF NOT EXISTS sessions (
         token_hash TEXT PRIMARY KEY,
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        expires_at INTEGER NOT NULL
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        user_agent TEXT NOT NULL DEFAULT ''
     );
     CREATE INDEX IF NOT EXISTS sessions_expiry_idx ON sessions(expires_at);
     CREATE TABLE IF NOT EXISTS password_reset_tokens (
@@ -144,15 +243,107 @@ db.exec(`
     );
     CREATE INDEX IF NOT EXISTS password_reset_user_idx
         ON password_reset_tokens(user_id, created_at);
+    CREATE TABLE IF NOT EXISTS email_verification_tokens (
+        token_hash TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        email TEXT NOT NULL COLLATE NOCASE,
+        purpose TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS email_verification_user_idx
+        ON email_verification_tokens(user_id);
+    CREATE TABLE IF NOT EXISTS rate_limit_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bucket TEXT NOT NULL,
+        key TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS rate_limit_lookup_idx
+        ON rate_limit_events(bucket, key, created_at);
+    CREATE TABLE IF NOT EXISTS sync_state (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        state TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
 `);
 const userColumns = new Set(db.prepare("PRAGMA table_info(users)").all().map((column) => column.name));
 if (!userColumns.has("profile_picture")) db.exec("ALTER TABLE users ADD COLUMN profile_picture BLOB");
 if (!userColumns.has("profile_picture_type")) db.exec("ALTER TABLE users ADD COLUMN profile_picture_type TEXT");
-db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(Date.now());
-db.prepare("DELETE FROM password_reset_tokens WHERE expires_at <= ?").run(Date.now());
+if (!userColumns.has("email_verified_at")) {
+    db.exec("ALTER TABLE users ADD COLUMN email_verified_at TEXT");
+    db.exec("UPDATE users SET email_verified_at = created_at WHERE email_verified_at IS NULL");
+}
+const sessionColumns = new Set(db.prepare("PRAGMA table_info(sessions)").all().map((column) => column.name));
+if (!sessionColumns.has("created_at")) db.exec("ALTER TABLE sessions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0");
+if (!sessionColumns.has("user_agent")) db.exec("ALTER TABLE sessions ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''");
+
+const coverCacheMaxMb = Number(process.env.COVER_CACHE_MAX_MB ?? DEFAULT_COVER_CACHE_MB);
+const coverCache = createCoverCache({
+    directory: path.resolve(process.env.COVER_CACHE_DIR || path.join(path.dirname(databasePath), "cover-cache")),
+    maxBytes: Number.isFinite(coverCacheMaxMb) && coverCacheMaxMb > 0 ? coverCacheMaxMb * 1024 * 1024 : 0
+});
+
+function cleanupExpiredData(now = Date.now()) {
+    db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now);
+    db.prepare("DELETE FROM password_reset_tokens WHERE expires_at <= ?").run(now);
+    db.prepare("DELETE FROM email_verification_tokens WHERE expires_at <= ?").run(now);
+    db.prepare("DELETE FROM rate_limit_events WHERE created_at <= ?").run(now - 24 * 60 * 60 * 1000);
+}
+
+cleanupExpiredData();
+const cleanupTimer = setInterval(() => {
+    try {
+        cleanupExpiredData();
+    } catch (error) {
+        console.error("Scheduled cleanup failed:", error.message);
+    }
+}, SESSION_CLEANUP_INTERVAL_MS);
+cleanupTimer.unref();
+
+function parseTrustProxy(value) {
+    const raw = value?.trim();
+    if (!raw || raw === "0" || raw.toLowerCase() === "false") return false;
+    if (/^\d+$/.test(raw)) return Number(raw);
+    if (raw.toLowerCase() === "true") {
+        throw new Error("TRUST_PROXY must be a hop count or a proxy address list, not 'true'.");
+    }
+    return raw;
+}
 
 app.set("view engine", "ejs");
+app.set("trust proxy", parseTrustProxy(process.env.TRUST_PROXY));
 app.set("views", fileURLToPath(new URL("./views", import.meta.url)));
+app.disable("x-powered-by");
+app.use((req, res, next) => {
+    res.set("X-Content-Type-Options", "nosniff");
+    res.set("X-Frame-Options", "DENY");
+    res.set("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    const cspDirectives = [
+        "default-src 'self'",
+        "base-uri 'self'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+        "frame-src 'none'",
+        "object-src 'none'",
+        "media-src 'none'",
+        "worker-src 'none'",
+        "manifest-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' https://fonts.gstatic.com",
+        "img-src 'self' data: https:",
+        "connect-src 'self'"
+    ];
+    if (process.env.NODE_ENV === "production") {
+        cspDirectives.push("upgrade-insecure-requests");
+        res.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    }
+    res.set("Content-Security-Policy", cspDirectives.join("; "));
+    next();
+});
+app.use("/api", express.json({ limit: "256kb" }));
 app.use(express.urlencoded({ extended: false, limit: "20kb" }));
 app.use(express.static(fileURLToPath(new URL("./public", import.meta.url))));
 app.get("/favicon/:color.svg", (req, res) => {
@@ -161,6 +352,16 @@ app.get("/favicon/:color.svg", (req, res) => {
     res.type("image/svg+xml")
         .set("Cache-Control", "public, max-age=31536000, immutable")
         .send(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path fill="#${color.toLowerCase()}" d="M32 4 38.5 23.1 58.6 23.5 42.3 35.9 48.2 55.1 32 43.5 15.8 55.1 21.7 35.9 5.4 23.5 25.5 23.1Z"/></svg>`);
+});
+
+app.get("/healthz", (req, res) => {
+    try {
+        db.prepare("SELECT 1").get();
+        res.set("Cache-Control", "no-store").json({ status: "ok", uptime: Math.floor(process.uptime()) });
+    } catch (error) {
+        console.error("Health check failed:", error.message);
+        res.status(503).set("Cache-Control", "no-store").json({ status: "error" });
+    }
 });
 
 function localizedText(text, language = "en") {
@@ -339,10 +540,291 @@ function validCsrfValue(value) {
 }
 
 function validCsrfToken(req) {
-    const submitted = req.body?._csrf;
+    const submitted = req.body?._csrf || req.get("x-csrf-token");
     const cookie = getCookie(req, CSRF_COOKIE);
     if (typeof submitted !== "string" || !constantTimeEqual(submitted, cookie)) return false;
     return validCsrfValue(submitted);
+}
+
+function requestIp(req) {
+    return req.ip || req.socket.remoteAddress || "unknown";
+}
+
+let lastRateLimitCleanup = 0;
+
+function cleanupRateLimits(now = Date.now()) {
+    if (now - lastRateLimitCleanup < 10 * 60 * 1000) return;
+    lastRateLimitCleanup = now;
+    db.prepare("DELETE FROM rate_limit_events WHERE created_at <= ?").run(now - 24 * 60 * 60 * 1000);
+}
+
+function rateLimitStatus(bucket, key, windowMs, max) {
+    const now = Date.now();
+    const recent = db.prepare(`
+        SELECT created_at FROM rate_limit_events
+        WHERE bucket = ? AND key = ? AND created_at > ?
+        ORDER BY created_at ASC
+    `).all(bucket, key, now - windowMs);
+    if (recent.length < max) return { limited: false, retryAfter: 0 };
+    return {
+        limited: true,
+        retryAfter: Math.max(1, Math.ceil((recent[0].created_at + windowMs - now) / 1000))
+    };
+}
+
+function recordRateLimit(bucket, key) {
+    const now = Date.now();
+    cleanupRateLimits(now);
+    db.prepare("INSERT INTO rate_limit_events (bucket, key, created_at) VALUES (?, ?, ?)")
+        .run(bucket, key, now);
+}
+
+function clearRateLimit(bucket, key) {
+    db.prepare("DELETE FROM rate_limit_events WHERE bucket = ? AND key = ?").run(bucket, key);
+}
+
+const publicRateLimits = new Map();
+
+function memoryRateLimitStatus(bucket, key, windowMs, max) {
+    const now = Date.now();
+    const mapKey = `${bucket}:${key}`;
+    let entry = publicRateLimits.get(mapKey);
+    if (!entry || entry.resetAt <= now) {
+        if (publicRateLimits.size > 10000) {
+            for (const [storedKey, stored] of publicRateLimits) {
+                if (stored.resetAt <= now) publicRateLimits.delete(storedKey);
+            }
+        }
+        entry = { count: 0, resetAt: now + windowMs };
+        publicRateLimits.set(mapKey, entry);
+    }
+    entry.count += 1;
+    if (entry.count > max) {
+        return { limited: true, retryAfter: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+    }
+    return { limited: false, retryAfter: 0 };
+}
+
+function limitPublicRoute(bucket, windowMs, max) {
+    return (req, res, next) => {
+        const limit = memoryRateLimitStatus(bucket, requestIp(req), windowMs, max);
+        if (!limit.limited) return next();
+        res.set("Retry-After", String(limit.retryAfter));
+        if (req.path.startsWith("/api/") || req.path.startsWith("/image/")) {
+            return res.status(429).type("text/plain").send("Too many requests. Please wait and try again.");
+        }
+        applyBaseLocals(res);
+        return res.status(429).render("error", {
+            pageTitle: "Too many requests",
+            message: "Too many requests from this connection. Please wait a minute and try again."
+        });
+    };
+}
+
+function waitForMinimumTime(startedAt, minimumMs) {
+    const remaining = minimumMs - (Date.now() - startedAt);
+    return remaining > 0 ? sleep(remaining) : Promise.resolve();
+}
+
+function passwordCheckLimit(req) {
+    return rateLimitStatus(
+        "password-check", String(req.currentUser.id), PASSWORD_CHECK_RATE_WINDOW_MS, PASSWORD_CHECK_MAX
+    );
+}
+
+function recordPasswordFailure(req) {
+    recordRateLimit("password-check", String(req.currentUser.id));
+}
+
+function clearPasswordFailures(req) {
+    clearRateLimit("password-check", String(req.currentUser.id));
+}
+
+function createEmailVerificationToken(userId, email, purpose) {
+    db.prepare("DELETE FROM email_verification_tokens WHERE user_id = ?").run(userId);
+    const token = randomBytes(32).toString("base64url");
+    const tokenHash = createHash("sha256").update(token).digest("hex");
+    const now = Date.now();
+    db.prepare(`
+        INSERT INTO email_verification_tokens (token_hash, user_id, email, purpose, expires_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+    `).run(tokenHash, userId, email, purpose, now + EMAIL_VERIFICATION_TTL_MS, now);
+    return token;
+}
+
+async function sendVerificationEmail(mailer, { email, username, token, purpose }) {
+    const verifyUrl = `${APP_BASE_URL.replace(/\/+$/, "")}/verify-email/${token}`;
+    const isChange = purpose === "change";
+    await mailer.transporter.sendMail({
+        from: mailer.from,
+        to: email,
+        subject: isChange ? "Confirm your new MangaVerse email" : "Verify your MangaVerse email",
+        text: `Hello ${username},\n\n` +
+            `${isChange ? "Confirm this email address for your MangaVerse account:" : "Confirm your email address for MangaVerse:"}\n` +
+            `${verifyUrl}\n\nThis link expires in 24 hours. If you did not request this, you can ignore this email.`
+    });
+}
+
+function getPendingEmail(userId) {
+    const row = db.prepare(`
+        SELECT email FROM email_verification_tokens
+        WHERE user_id = ? AND purpose = 'change' AND expires_at > ?
+        ORDER BY created_at DESC LIMIT 1
+    `).get(userId, Date.now());
+    return row?.email?.toLowerCase() || "";
+}
+
+async function sendSecurityNotice({ to, username, subject, lines }) {
+    let mailer;
+    try {
+        mailer = getSmtpMailer();
+    } catch (error) {
+        console.error("Security notice email configuration is invalid:", error.message);
+        return;
+    }
+    if (!mailer) return;
+    try {
+        await mailer.transporter.sendMail({
+            from: mailer.from,
+            to,
+            subject,
+            text: `Hello ${username},\n\n${lines.join("\n")}\n\n` +
+                "If you did not do this, reset your password and contact the site owner right away."
+        });
+    } catch (error) {
+        console.error("Security notice email delivery failed:", error.message);
+    }
+}
+
+function createContactToken() {
+    const issuedAt = Date.now().toString(36);
+    const signature = createHmac("sha256", sessionSecret)
+        .update(`contact-form:${issuedAt}`).digest("base64url");
+    return `${issuedAt}.${signature}`;
+}
+
+function contactFormIssuedAt(value) {
+    if (typeof value !== "string") return null;
+    const [issuedAt, signature, extra] = value.split(".");
+    if (!issuedAt || !signature || extra) return null;
+    const expected = createHmac("sha256", sessionSecret)
+        .update(`contact-form:${issuedAt}`).digest("base64url");
+    if (!constantTimeEqual(signature, expected)) return null;
+    const timestamp = Number.parseInt(issuedAt, 36);
+    return Number.isSafeInteger(timestamp) ? timestamp : null;
+}
+
+function checkContactRateLimit(req) {
+    const ipKey = requestIp(req);
+    const ipCheck = rateLimitStatus("contact-ip", ipKey, CONTACT_RATE_WINDOW_MS, CONTACT_RATE_MAX_PER_IP);
+    if (ipCheck.limited) return { allowed: false, retryAfter: ipCheck.retryAfter };
+    const totalCheck = rateLimitStatus("contact-total", "all", CONTACT_TOTAL_WINDOW_MS, CONTACT_TOTAL_MAX);
+    if (totalCheck.limited) return { allowed: false, retryAfter: totalCheck.retryAfter };
+    recordRateLimit("contact-ip", ipKey);
+    recordRateLimit("contact-total", "all");
+    return { allowed: true, retryAfter: 0 };
+}
+
+function requireApiAuth(req, res, next) {
+    if (!req.currentUser) {
+        return res.status(401).json({ error: "Sign in to use this feature." });
+    }
+    next();
+}
+
+function syncText(value, maxLength) {
+    return typeof value === "string" ? value.trim().slice(0, maxLength) : "";
+}
+
+function syncDate(value) {
+    return typeof value === "string" && !Number.isNaN(Date.parse(value)) ? value : "";
+}
+
+function sanitizeSyncState(body) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+        throw new Error("The sync data is invalid.");
+    }
+    const state = {
+        customFolders: [],
+        library: [],
+        history: [],
+        progress: {},
+        notifications: [],
+        snapshots: {}
+    };
+    const folderNames = new Set(DEFAULT_BOOKMARK_FOLDERS.map((folder) => folder.name.toLocaleLowerCase()));
+    const folderIds = new Set(DEFAULT_BOOKMARK_FOLDER_IDS);
+    for (const folder of Array.isArray(body.customFolders) ? body.customFolders : []) {
+        if (state.customFolders.length >= 20) break;
+        const id = syncText(folder?.id, 80);
+        const name = syncText(folder?.name, 32);
+        if (!/^custom-[a-z0-9-]{1,64}$/.test(id) || !name) continue;
+        const normalizedName = name.toLocaleLowerCase();
+        if (folderIds.has(id) || folderNames.has(normalizedName)) continue;
+        folderIds.add(id);
+        folderNames.add(normalizedName);
+        state.customFolders.push({ id, name });
+    }
+    for (const item of Array.isArray(body.library) ? body.library : []) {
+        if (state.library.length >= 500) break;
+        const id = syncText(item?.id, 64);
+        if (!validId(id)) continue;
+        const folderId = folderIds.has(item?.folderId) && item.folderId !== "all" ? item.folderId : "plan-to-read";
+        state.library.push({
+            id,
+            title: syncText(item?.title, 300) || "Untitled",
+            cover: syncText(item?.cover, 500),
+            folderId,
+            addedAt: syncDate(item?.addedAt) || new Date().toISOString()
+        });
+    }
+    for (const item of Array.isArray(body.history) ? body.history : []) {
+        if (state.history.length >= 20) break;
+        const entry = {
+            chapterId: syncText(item?.chapterId, 64),
+            mangaId: syncText(item?.mangaId, 64),
+            mangaTitle: syncText(item?.mangaTitle, 300),
+            chapterTitle: syncText(item?.chapterTitle, 300),
+            readAt: syncDate(item?.readAt)
+        };
+        if (!validId(entry.chapterId) || !validId(entry.mangaId) || !entry.mangaTitle ||
+            !entry.chapterTitle || !entry.readAt) continue;
+        if (state.history.some((existing) => existing.chapterId === entry.chapterId)) continue;
+        state.history.push(entry);
+    }
+    state.history.sort((left, right) => Date.parse(right.readAt) - Date.parse(left.readAt));
+    for (const [mangaId, chapterId] of Object.entries(
+        body.progress && typeof body.progress === "object" && !Array.isArray(body.progress) ? body.progress : {}
+    )) {
+        if (Object.keys(state.progress).length >= 500) break;
+        if (validId(mangaId) && typeof chapterId === "string" && validId(chapterId)) {
+            state.progress[mangaId] = chapterId;
+        }
+    }
+    for (const item of Array.isArray(body.notifications) ? body.notifications : []) {
+        if (state.notifications.length >= 100) break;
+        const entry = {
+            id: syncText(item?.id, 200),
+            mangaId: syncText(item?.mangaId, 64),
+            title: syncText(item?.title, 300),
+            chapter: syncText(item?.chapter, 40),
+            createdAt: syncDate(item?.createdAt),
+            readAt: syncDate(item?.readAt)
+        };
+        if (!entry.id || !validId(entry.mangaId) || !entry.title || !entry.createdAt) continue;
+        if (state.notifications.some((existing) => existing.id === entry.id)) continue;
+        state.notifications.push(entry);
+    }
+    state.notifications.sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
+    for (const [mangaId, chapterKey] of Object.entries(
+        body.snapshots && typeof body.snapshots === "object" && !Array.isArray(body.snapshots) ? body.snapshots : {}
+    )) {
+        if (Object.keys(state.snapshots).length >= 500) break;
+        if (validId(mangaId) && typeof chapterKey === "string" && chapterKey.length > 0 && chapterKey.length <= 200) {
+            state.snapshots[mangaId] = chapterKey;
+        }
+    }
+    return state;
 }
 
 function isHexColor(value) {
@@ -388,8 +870,8 @@ function themeStyle(theme) {
         "--line-strong": mixColors(theme.surface, text, light ? 0.25 : 0.3),
         "--muted": muted,
         "--text": text,
-        "--text-secondary": mixColors(text, theme.background, 0.82),
-        "--text-subtle": mixColors(text, theme.background, 0.68),
+        "--text-secondary": mixColors(text, theme.background, 0.18),
+        "--text-subtle": mixColors(text, theme.background, 0.32),
         "--accent": theme.accent,
         "--accent-ink": accentInk,
         "--surface-hover": hover,
@@ -487,47 +969,85 @@ function resolveTheme(preferences) {
         THEMES[0];
 }
 
+function applyBaseLocals(res) {
+    res.locals.currentUser = res.locals.currentUser ?? null;
+    res.locals.userPreferences = res.locals.userPreferences ?? { ...DEFAULT_PREFERENCES };
+    res.locals.activeTheme = res.locals.activeTheme ?? resolveTheme(res.locals.userPreferences);
+    res.locals.themeMode = res.locals.themeMode ??
+        (colorLuminance(res.locals.activeTheme.background) > 0.42 ? "light" : "dark");
+    res.locals.themeStyle = res.locals.themeStyle ?? themeStyle(res.locals.activeTheme);
+    res.locals.csrfToken = res.locals.csrfToken ?? createCsrfToken();
+}
+
+function sameOriginRequest(req) {
+    const fetchSite = req.get("sec-fetch-site");
+    if (fetchSite && !["same-origin", "same-site", "none"].includes(fetchSite)) return false;
+    const origin = req.get("origin");
+    if (!origin) return true;
+    try {
+        return new URL(origin).origin === `${req.protocol}://${req.get("host")}`;
+    } catch {
+        return false;
+    }
+}
+
+function rejectCsrf(res) {
+    return res.status(403).render("error", {
+        pageTitle: "Request could not be verified",
+        message: "Refresh the page and try again."
+    });
+}
+
 function loadUserContext(req, res, next) {
-    const token = getCookie(req, SESSION_COOKIE);
-    if (/^[A-Za-z0-9_-]{43}$/.test(token)) {
-        const tokenHash = createHash("sha256").update(token).digest("hex");
-        const row = db.prepare(`
-            SELECT users.id, users.username, users.email, users.preferences,
-                users.profile_picture IS NOT NULL AS has_profile_picture
-            FROM sessions
-            JOIN users ON users.id = sessions.user_id
-            WHERE sessions.token_hash = ? AND sessions.expires_at > ?
-        `).get(tokenHash, Date.now());
-        if (row) {
-            req.currentUser = {
-                id: row.id,
-                username: row.username,
-                email: row.email,
-                hasProfilePicture: Boolean(row.has_profile_picture),
-                preferences: readPreferences(row.preferences)
-            };
-            req.sessionTokenHash = tokenHash;
-        } else {
-            db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+    try {
+        res.locals.currentPath = req.path;
+        const token = getCookie(req, SESSION_COOKIE);
+        if (/^[A-Za-z0-9_-]{43}$/.test(token)) {
+            const tokenHash = createHash("sha256").update(token).digest("hex");
+            const row = db.prepare(`
+                SELECT users.id, users.username, users.email, users.preferences,
+                    users.profile_picture IS NOT NULL AS has_profile_picture,
+                    users.email_verified_at IS NOT NULL AS email_verified
+                FROM sessions
+                JOIN users ON users.id = sessions.user_id
+                WHERE sessions.token_hash = ? AND sessions.expires_at > ?
+            `).get(tokenHash, Date.now());
+            if (row) {
+                req.currentUser = {
+                    id: row.id,
+                    username: row.username,
+                    email: row.email,
+                    hasProfilePicture: Boolean(row.has_profile_picture),
+                    emailVerified: Boolean(row.email_verified),
+                    preferences: readPreferences(row.preferences)
+                };
+                req.sessionTokenHash = tokenHash;
+            } else {
+                db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+            }
         }
-    }
 
-    res.locals.currentUser = req.currentUser || null;
-    res.locals.userPreferences = req.currentUser?.preferences || { ...DEFAULT_PREFERENCES };
-    res.locals.activeTheme = resolveTheme(res.locals.userPreferences);
-    res.locals.themeMode = colorLuminance(res.locals.activeTheme.background) > 0.42 ? "light" : "dark";
-    res.locals.themeStyle = themeStyle(res.locals.activeTheme);
-    const csrfCookie = getCookie(req, CSRF_COOKIE);
-    res.locals.csrfToken = validCsrfValue(csrfCookie) ? csrfCookie : createCsrfToken();
-    appendCookie(res, CSRF_COOKIE, res.locals.csrfToken, { maxAge: 6 * 60 * 60 });
+        res.locals.currentUser = req.currentUser || null;
+        res.locals.userPreferences = req.currentUser?.preferences || { ...DEFAULT_PREFERENCES };
+        res.locals.activeTheme = resolveTheme(res.locals.userPreferences);
+        res.locals.themeMode = colorLuminance(res.locals.activeTheme.background) > 0.42 ? "light" : "dark";
+        res.locals.themeStyle = themeStyle(res.locals.activeTheme);
+        const csrfCookie = getCookie(req, CSRF_COOKIE);
+        res.locals.csrfToken = validCsrfValue(csrfCookie) ? csrfCookie : createCsrfToken();
+        appendCookie(res, CSRF_COOKIE, res.locals.csrfToken, { httpOnly: true, maxAge: 6 * 60 * 60 });
 
-    if (req.method === "POST" && req.path !== "/profile/picture" && !validCsrfToken(req)) {
-        return res.status(403).render("error", {
-            pageTitle: "Request could not be verified",
-            message: "Refresh the page and try again."
-        });
+        if (req.method === "POST") {
+            if (req.path === "/profile/picture" && !req.get("x-csrf-token")) {
+                // The multipart body is parsed later, so block clear cross-site posts now.
+                if (!sameOriginRequest(req)) return rejectCsrf(res);
+            } else if (!validCsrfToken(req)) {
+                return rejectCsrf(res);
+            }
+        }
+        next();
+    } catch (error) {
+        next(error);
     }
-    next();
 }
 
 function requireAuth(req, res, next) {
@@ -543,9 +1063,13 @@ function startSession(req, res, userId) {
     }
     const token = randomBytes(32).toString("base64url");
     const tokenHash = createHash("sha256").update(token).digest("hex");
-    const expiresAt = Date.now() + SESSION_TTL_MS;
-    db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
-        .run(tokenHash, userId, expiresAt);
+    const now = Date.now();
+    const expiresAt = now + SESSION_TTL_MS;
+    const userAgent = typeof req.get("user-agent") === "string" ? req.get("user-agent") : "";
+    db.prepare(`
+        INSERT INTO sessions (token_hash, user_id, expires_at, created_at, user_agent)
+        VALUES (?, ?, ?, ?, ?)
+    `).run(tokenHash, userId, expiresAt, now, userAgent.slice(0, 255));
     appendCookie(res, SESSION_COOKIE, token, {
         httpOnly: true,
         maxAge: Math.floor(SESSION_TTL_MS / 1000)
@@ -553,10 +1077,21 @@ function startSession(req, res, userId) {
 }
 
 function safeReturnPath(value) {
-    if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//") || value.includes("\\")) {
+    if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//") ||
+        value.includes("\\") || /[\u0000-\u001f\u007f]/.test(value)) {
         return "/";
     }
     return value;
+}
+
+function safeExternalUrl(value) {
+    if (typeof value !== "string" || !value.trim()) return "";
+    try {
+        const url = new URL(value);
+        return url.protocol === "https:" || url.protocol === "http:" ? url.toString() : "";
+    } catch {
+        return "";
+    }
 }
 
 app.use(loadUserContext);
@@ -622,22 +1157,18 @@ function selectedTypeFilters(filters) {
     return filters?.type && Object.hasOwn(MANGA_TYPES, filters.type) ? [filters.type] : [];
 }
 
-let genreTagCache;
-
 async function getGenreTags() {
-    if (genreTagCache) return genreTagCache;
-    const { data } = await api.get("/manga/tag");
-    genreTagCache = (data.data || [])
+    const { data } = await apiGet("/manga/tag", { cacheTtl: 10 * 60 * 1000 });
+    return (data.data || [])
         .filter((tag) => tag.attributes?.group === "genre")
         .map((tag) => ({ id: tag.id, name: localizedText(tag.attributes?.name) }))
         .filter((tag) => tag.name)
         .sort((a, b) => a.name.localeCompare(b.name));
-    return genreTagCache;
 }
 
 async function findAuthorId(name) {
     if (!name) return null;
-    const { data } = await api.get("/author", { params: { name, limit: 10 } });
+    const { data } = await apiGet("/author", { params: { name, limit: 10 } });
     const authors = data.data || [];
     const exactMatch = authors.find((author) =>
         author.attributes?.name?.toLocaleLowerCase() === name.toLocaleLowerCase());
@@ -696,7 +1227,7 @@ function buildBrowseUrl(filters, offset, path) {
 }
 
 async function findManga({ filters, offset = 0, authorId, limit = PAGE_SIZE } = {}) {
-    const { data } = await api.get("/manga", {
+    const { data } = await apiGet("/manga", {
         params: mangaQuery({ filters, offset, authorId, limit })
     });
     const results = data.data || [];
@@ -713,39 +1244,45 @@ async function findChapters(mangaId) {
     params.set("translatedLanguage[]", "en");
     params.set("order[chapter]", "desc");
     params.set("includes[]", "scanlation_group");
-    const { data } = await api.get(`/manga/${mangaId}/feed`, { params });
+    const { data } = await apiGet(`/manga/${mangaId}/feed`, { params });
     return sortChapters(data.data || []);
 }
 
-app.get("/image/covers/:mangaId/:fileName", async (req, res) => {
+app.get("/image/covers/:mangaId/:fileName", limitPublicRoute("cover", COVER_RATE_WINDOW_MS, COVER_RATE_MAX), async (req, res) => {
     const { mangaId, fileName } = req.params;
     if (!validId(mangaId) || !/^[a-f0-9-]+\.(?:jpe?g|png|webp)$/i.test(fileName)) {
         return res.sendStatus(404);
+    }
+
+    const extension = fileName.split(".").pop().toLowerCase();
+    const cacheName = `${mangaId.toLowerCase()}-${fileName.toLowerCase()}`;
+    const cached = coverCache.get(cacheName);
+    if (cached) {
+        return res.set("Content-Type", COVER_TYPES[extension])
+            .set("Cache-Control", "public, max-age=86400")
+            .send(cached);
     }
 
     try {
         const upstream = await axios.get(
             `${COVER_BASE_URL}/${mangaId}/${encodeURIComponent(fileName)}`,
             {
-                responseType: "stream",
+                responseType: "arraybuffer",
                 timeout: 12000,
+                maxContentLength: 8 * 1024 * 1024,
                 headers: { "User-Agent": "MangaVerse/1.0 (MangaDex API reader)" }
             }
         );
-        const contentType = upstream.headers["content-type"];
-        if (!contentType?.startsWith("image/")) {
-            upstream.data.destroy();
+        const image = Buffer.from(upstream.data);
+        const expectedType = COVER_TYPES[extension];
+        if (!expectedType || getProfilePictureType(image) !== expectedType) {
             return res.status(502).type("text/plain").send("MangaDex did not return an image.");
         }
 
-        res.set("Content-Type", contentType);
+        coverCache.set(cacheName, image);
+        res.set("Content-Type", expectedType);
         res.set("Cache-Control", "public, max-age=86400");
-        upstream.data.on("error", (error) => {
-            console.error("MangaDex cover image stream failed:", error.message);
-            if (res.headersSent) res.destroy(error);
-            else res.status(502).end();
-        });
-        upstream.data.pipe(res);
+        res.send(image);
     } catch (error) {
         console.error("MangaDex cover image request failed:", error.message);
         res.status(error.response?.status || 502).type("text/plain").send("Cover image unavailable.");
@@ -827,17 +1364,19 @@ async function renderBrowsePage(req, res, browsePage, path) {
     }
 }
 
-app.get("/", async (req, res) => renderBrowsePage(req, res, false, "/"));
-app.get("/browse", async (req, res) => renderBrowsePage(req, res, true, "/browse"));
+const publicPageLimit = limitPublicRoute("public-page", PUBLIC_PAGE_RATE_WINDOW_MS, PUBLIC_PAGE_RATE_MAX);
+const publicApiLimit = limitPublicRoute("public-api", PUBLIC_API_RATE_WINDOW_MS, PUBLIC_API_RATE_MAX);
+app.get("/", publicPageLimit, async (req, res) => renderBrowsePage(req, res, false, "/"));
+app.get("/browse", publicPageLimit, async (req, res) => renderBrowsePage(req, res, true, "/browse"));
 app.get("/search", (req, res) => {
     res.redirect(301, `/browse${req.originalUrl.slice("/search".length)}`);
 });
 
-app.get("/random", async (req, res) => {
+app.get("/random", publicPageLimit, async (req, res) => {
     try {
         const params = new URLSearchParams();
         DEFAULT_CONTENT_RATINGS.forEach((rating) => params.append("contentRating[]", rating));
-        const { data } = await api.get("/manga/random", { params });
+        const { data } = await apiGet("/manga/random", { params, cacheTtl: 0 });
         const mangaId = data.data?.id;
         if (!validId(mangaId)) throw new Error("MangaDex returned an invalid random title.");
         res.redirect(`/title/${mangaId}`);
@@ -874,6 +1413,13 @@ app.post("/register", async (req, res) => {
         next
     });
 
+    const registerIp = requestIp(req);
+    const registerLimit = rateLimitStatus("register-ip", registerIp, REGISTER_RATE_WINDOW_MS, REGISTER_MAX_PER_IP);
+    if (registerLimit.limited) {
+        res.set("Retry-After", String(registerLimit.retryAfter));
+        return renderRegistrationError("Too many accounts have been created from this connection. Please wait and try again.", 429);
+    }
+
     if (!/^[a-zA-Z0-9_]{3,24}$/.test(username)) {
         return renderRegistrationError("Use 3–24 letters, numbers, or underscores for your username.");
     }
@@ -887,12 +1433,12 @@ app.post("/register", async (req, res) => {
         return renderRegistrationError("The passwords do not match.");
     }
 
+    const { salt, hash } = await hashPassword(password);
     const existing = db.prepare(
         "SELECT id FROM users WHERE username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE"
     ).get(username, email);
     if (existing) return renderRegistrationError("That username or email is already registered.", 409);
 
-    const { salt, hash } = await hashPassword(password);
     const result = db.prepare(`
         INSERT INTO users (username, email, password_salt, password_hash, preferences, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
@@ -904,7 +1450,23 @@ app.post("/register", async (req, res) => {
         JSON.stringify(DEFAULT_PREFERENCES),
         new Date().toISOString()
     );
-    startSession(req, res, Number(result.lastInsertRowid));
+    const userId = Number(result.lastInsertRowid);
+    recordRateLimit("register-ip", registerIp);
+    startSession(req, res, userId);
+    let mailer = null;
+    try {
+        mailer = getSmtpMailer();
+    } catch (error) {
+        console.error("Verification email configuration is invalid:", error.message);
+    }
+    if (mailer) {
+        const verifyToken = createEmailVerificationToken(userId, email, "signup");
+        try {
+            await sendVerificationEmail(mailer, { email, username, token: verifyToken, purpose: "signup" });
+        } catch (error) {
+            console.error("Verification email delivery failed:", error.message);
+        }
+    }
     res.redirect(next);
 });
 
@@ -915,6 +1477,8 @@ app.get("/login", (req, res) => {
         error: "",
         identifier: "",
         reset: req.query.reset === "1",
+        verified: req.query.verified === "1",
+        deleted: req.query.deleted === "1",
         next: safeReturnPath(req.query.next)
     });
 });
@@ -924,21 +1488,45 @@ app.post("/login", async (req, res) => {
     const identifier = typeof req.body.identifier === "string" ? req.body.identifier.trim() : "";
     const password = typeof req.body.password === "string" ? req.body.password : "";
     const next = safeReturnPath(req.body.next);
+    const ip = requestIp(req);
+    const identifierKey = identifier.toLocaleLowerCase().slice(0, 254);
+    const ipLimit = rateLimitStatus("login-ip", ip, LOGIN_RATE_WINDOW_MS, LOGIN_RATE_MAX_PER_IP);
+    const identifierLimit = identifierKey
+        ? rateLimitStatus("login-identifier", identifierKey, LOGIN_RATE_WINDOW_MS, LOGIN_RATE_MAX_PER_IDENTIFIER)
+        : { limited: false, retryAfter: 0 };
+    if (ipLimit.limited || identifierLimit.limited) {
+        res.set("Retry-After", String(Math.max(ipLimit.retryAfter, identifierLimit.retryAfter)));
+        return res.status(429).render("login", {
+            pageTitle: "Sign in",
+            error: "Too many sign-in attempts. Please wait a few minutes and try again.",
+            identifier,
+            reset: false,
+            verified: false,
+            deleted: false,
+            next
+        });
+    }
+
     const user = db.prepare(`
         SELECT id, password_salt, password_hash
         FROM users
         WHERE username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE
     `).get(identifier, identifier);
     if (!await passwordMatches(password, user)) {
+        recordRateLimit("login-ip", ip);
+        if (identifierKey) recordRateLimit("login-identifier", identifierKey);
         return res.status(401).render("login", {
             pageTitle: "Sign in",
             error: "The username/email or password is incorrect.",
             identifier,
             reset: false,
+            verified: false,
+            deleted: false,
             next
         });
     }
 
+    if (identifierKey) clearRateLimit("login-identifier", identifierKey);
     startSession(req, res, user.id);
     res.redirect(next);
 });
@@ -958,7 +1546,8 @@ app.get("/contact", (req, res) => {
         subject: "",
         message: "",
         error: "",
-        sent: false
+        sent: false,
+        contactToken: createContactToken()
     });
 });
 
@@ -966,7 +1555,33 @@ app.post("/contact", async (req, res) => {
     const email = typeof req.body.email === "string" ? req.body.email.trim() : "";
     const subject = typeof req.body.subject === "string" ? req.body.subject.trim() : "";
     const message = typeof req.body.message === "string" ? req.body.message.trim() : "";
-    const pageData = { pageTitle: "Contact us", email, subject, message, error: "", sent: false };
+    const submittedIssuedAt = contactFormIssuedAt(req.body.contactToken);
+    const contactToken = submittedIssuedAt !== null ? req.body.contactToken : createContactToken();
+    const pageData = {
+        pageTitle: "Contact us", email, subject, message, error: "", sent: false, contactToken
+    };
+
+    if (typeof req.body.website === "string" && req.body.website.trim()) {
+        console.warn("Contact form honeypot was filled. Message was not sent.");
+        return res.render("contact", {
+            ...pageData, email: "", subject: "", message: "", sent: true, contactToken: createContactToken()
+        });
+    }
+
+    const now = Date.now();
+    if (submittedIssuedAt === null || now - submittedIssuedAt > CONTACT_FORM_MAX_AGE_MS) {
+        return res.status(400).render("contact", {
+            ...pageData,
+            contactToken: createContactToken(),
+            error: "This form has expired. Please wait a few seconds and click Send again."
+        });
+    }
+    if (now - submittedIssuedAt < CONTACT_FORM_MIN_AGE_MS) {
+        return res.status(400).render("contact", {
+            ...pageData,
+            error: "Please wait a few seconds before sending your message."
+        });
+    }
 
     if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
         subject.length < 1 || subject.length > 120 || /[\r\n]/.test(subject) ||
@@ -994,6 +1609,15 @@ app.post("/contact", async (req, res) => {
         });
     }
 
+    const rateLimit = checkContactRateLimit(req);
+    if (!rateLimit.allowed) {
+        res.set("Retry-After", String(rateLimit.retryAfter));
+        return res.status(429).render("contact", {
+            ...pageData,
+            error: "Too many messages have been sent recently. Please wait a few minutes and try again."
+        });
+    }
+
     try {
         await mailer.transporter.sendMail({
             from: mailer.from,
@@ -1010,7 +1634,157 @@ app.post("/contact", async (req, res) => {
         });
     }
 
-    res.render("contact", { ...pageData, sent: true });
+    res.render("contact", {
+        ...pageData, email: "", subject: "", message: "", sent: true, contactToken: createContactToken()
+    });
+});
+
+app.get("/verify-email/:token", async (req, res) => {
+    const token = req.params.token;
+    const tokenHash = /^[A-Za-z0-9_-]{43}$/.test(token)
+        ? createHash("sha256").update(token).digest("hex")
+        : "";
+    const record = tokenHash ? db.prepare(`
+        SELECT user_id, email, purpose FROM email_verification_tokens
+        WHERE token_hash = ? AND expires_at > ?
+    `).get(tokenHash, Date.now()) : null;
+    const renderVerifyError = (status, message) => res.status(status).render("error", {
+        pageTitle: "Email could not be verified",
+        message
+    });
+    if (!record || !["signup", "change"].includes(record.purpose)) {
+        return renderVerifyError(400, "This verification link is invalid or has expired.");
+    }
+    const user = db.prepare("SELECT id, username, email FROM users WHERE id = ?").get(record.user_id);
+    if (!user) return renderVerifyError(400, "This verification link is invalid or has expired.");
+
+    if (record.purpose === "signup") {
+        if (user.email.toLocaleLowerCase() !== record.email.toLocaleLowerCase()) {
+            return renderVerifyError(409, "This email address no longer matches your account.");
+        }
+        db.prepare("UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?) WHERE id = ?")
+            .run(new Date().toISOString(), user.id);
+    } else {
+        const taken = db.prepare(
+            "SELECT id FROM users WHERE email = ? COLLATE NOCASE AND id != ?"
+        ).get(record.email, user.id);
+        if (taken) return renderVerifyError(409, "That email address is already in use by another account.");
+        db.prepare("UPDATE users SET email = ?, email_verified_at = ? WHERE id = ?")
+            .run(record.email.toLowerCase(), new Date().toISOString(), user.id);
+    }
+    db.prepare("DELETE FROM email_verification_tokens WHERE user_id = ?").run(user.id);
+    if (record.purpose === "change") {
+        await sendSecurityNotice({
+            to: user.email,
+            username: user.username,
+            subject: "Your MangaVerse email address was changed",
+            lines: [
+                `Your MangaVerse email address was changed from ${user.email} to ${record.email.toLowerCase()}.`,
+                "Sign in with the new address from now on."
+            ]
+        });
+    }
+    if (req.currentUser?.id === user.id) return res.redirect("/profile?verified=1");
+    res.redirect("/login?verified=1");
+});
+
+app.post("/verify-email/resend", requireAuth, async (req, res) => {
+    const pendingEmail = getPendingEmail(req.currentUser.id);
+    if (req.currentUser.emailVerified && !pendingEmail) return res.redirect("/profile");
+    const limit = rateLimitStatus("verify-resend", String(req.currentUser.id), VERIFY_EMAIL_RESEND_WINDOW_MS, VERIFY_EMAIL_RESEND_MAX);
+    if (limit.limited) {
+        res.set("Retry-After", String(limit.retryAfter));
+        return res.redirect("/profile?verificationError=limit");
+    }
+    let mailer;
+    try {
+        mailer = getSmtpMailer();
+    } catch (error) {
+        console.error("Verification email configuration is invalid:", error.message);
+        return res.redirect("/profile?verificationError=config");
+    }
+    if (!mailer) return res.redirect("/profile?verificationError=config");
+
+    recordRateLimit("verify-resend", String(req.currentUser.id));
+    const email = pendingEmail || req.currentUser.email;
+    const purpose = pendingEmail ? "change" : "signup";
+    const token = createEmailVerificationToken(req.currentUser.id, email, purpose);
+    try {
+        await sendVerificationEmail(mailer, {
+            email,
+            username: req.currentUser.username,
+            token,
+            purpose
+        });
+    } catch (error) {
+        db.prepare("DELETE FROM email_verification_tokens WHERE user_id = ?").run(req.currentUser.id);
+        console.error("Verification email delivery failed:", error.message);
+        return res.redirect("/profile?verificationError=send");
+    }
+    res.redirect("/profile?verificationSent=1");
+});
+
+app.get("/api/sync", requireApiAuth, (req, res) => {
+    const row = db.prepare("SELECT state, updated_at FROM sync_state WHERE user_id = ?").get(req.currentUser.id);
+    let state = null;
+    let version = 0;
+    if (row) {
+        version = row.updated_at;
+        try {
+            state = JSON.parse(row.state);
+        } catch (error) {
+            console.error("Saved sync state could not be read:", error.message);
+        }
+    }
+    res.set("Cache-Control", "private, no-store").json({ state, version });
+});
+
+app.post("/api/sync", requireApiAuth, (req, res) => {
+    const syncLimit = rateLimitStatus(
+        "sync-write", String(req.currentUser.id), SYNC_WRITE_RATE_WINDOW_MS, SYNC_WRITE_MAX
+    );
+    if (syncLimit.limited) {
+        res.set("Retry-After", String(syncLimit.retryAfter));
+        return res.status(429).set("Cache-Control", "private, no-store")
+            .json({ error: "Too many sync saves. Please try again later." });
+    }
+    recordRateLimit("sync-write", String(req.currentUser.id));
+
+    const submittedVersion = req.body?.version;
+    if (!Number.isInteger(submittedVersion) || submittedVersion < 0) {
+        return res.status(400).json({ error: "The sync data is invalid." });
+    }
+    let state;
+    try {
+        state = sanitizeSyncState(req.body?.state);
+    } catch (error) {
+        return res.status(400).json({ error: "The sync data is invalid." });
+    }
+
+    const stored = db.prepare("SELECT state, updated_at FROM sync_state WHERE user_id = ?").get(req.currentUser.id);
+    const currentVersion = stored ? stored.updated_at : 0;
+    if (submittedVersion !== currentVersion) {
+        let currentState = null;
+        if (stored) {
+            try {
+                currentState = JSON.parse(stored.state);
+            } catch (error) {
+                console.error("Saved sync state could not be read:", error.message);
+            }
+        }
+        return res.status(409).set("Cache-Control", "private, no-store").json({
+            error: "Your account data changed in another browser. Reload the page to get the latest data.",
+            state: currentState,
+            version: currentVersion
+        });
+    }
+
+    const newVersion = Math.max(Date.now(), currentVersion + 1);
+    db.prepare(`
+        INSERT INTO sync_state (user_id, state, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at
+    `).run(req.currentUser.id, JSON.stringify(state), newVersion);
+    res.set("Cache-Control", "private, no-store").json({ ok: true, version: newVersion });
 });
 
 app.get("/forgot-password", (req, res) => {
@@ -1022,7 +1796,19 @@ app.get("/forgot-password", (req, res) => {
 });
 
 app.post("/forgot-password", async (req, res) => {
+    const startedAt = Date.now();
     const email = typeof req.body.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const ip = requestIp(req);
+    const ipLimit = rateLimitStatus("forgot-ip", ip, FORGOT_PASSWORD_RATE_WINDOW_MS, FORGOT_PASSWORD_MAX_PER_IP);
+    if (ipLimit.limited) {
+        res.set("Retry-After", String(ipLimit.retryAfter));
+        return res.status(429).render("forgot-password", {
+            pageTitle: "Forgot password",
+            error: "Too many reset requests. Please wait a few minutes and try again.",
+            sent: false
+        });
+    }
+    recordRateLimit("forgot-ip", ip);
     let mailer;
     try {
         mailer = getSmtpMailer();
@@ -1042,10 +1828,15 @@ app.post("/forgot-password", async (req, res) => {
         });
     }
 
-    const user = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+    const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+    const user = validEmail
         ? db.prepare("SELECT id, username, email FROM users WHERE email = ? COLLATE NOCASE").get(email)
         : null;
-    if (user) {
+    const emailLimit = validEmail
+        ? rateLimitStatus("forgot-email", email, FORGOT_PASSWORD_RATE_WINDOW_MS, FORGOT_PASSWORD_MAX_PER_EMAIL)
+        : { limited: true };
+    if (user && !emailLimit.limited) {
+        recordRateLimit("forgot-email", email);
         const now = Date.now();
         const recentRequest = db.prepare(`
             SELECT 1 FROM password_reset_tokens
@@ -1075,6 +1866,8 @@ app.post("/forgot-password", async (req, res) => {
         }
     }
 
+    // Keep the reply time close for known and unknown email addresses.
+    await waitForMinimumTime(startedAt, FORGOT_PASSWORD_MIN_RESPONSE_MS);
     res.render("forgot-password", {
         pageTitle: "Forgot password",
         error: "",
@@ -1148,6 +1941,16 @@ app.post("/reset-password/:token", async (req, res) => {
     } catch (error) {
         db.exec("ROLLBACK");
         throw error;
+    }
+
+    const resetUser = db.prepare("SELECT username, email FROM users WHERE id = ?").get(reset.user_id);
+    if (resetUser) {
+        await sendSecurityNotice({
+            to: resetUser.email,
+            username: resetUser.username,
+            subject: "Your MangaVerse password was reset",
+            lines: ["Your MangaVerse password was reset and all signed-in devices were signed out."]
+        });
     }
 
     appendCookie(res, SESSION_COOKIE, "", { httpOnly: true, maxAge: 0 });
@@ -1329,6 +2132,37 @@ app.post("/settings/themes/custom/:id/delete", requireAuth, (req, res) => {
     res.redirect("/settings/themes?deleted=1");
 });
 
+app.get("/settings/sessions", requireAuth, (req, res) => {
+    const sessions = db.prepare(`
+        SELECT token_hash, created_at, expires_at, user_agent
+        FROM sessions
+        WHERE user_id = ? AND expires_at > ?
+        ORDER BY created_at DESC
+    `).all(req.currentUser.id, Date.now());
+    res.render("sessions", {
+        pageTitle: "Active sessions",
+        signedOut: req.query.signedOut === "1",
+        sessions: sessions.map((session) => ({
+            current: session.token_hash === req.sessionTokenHash,
+            createdAt: session.created_at,
+            expiresAt: session.expires_at,
+            userAgent: session.user_agent || "Unknown browser"
+        }))
+    });
+});
+
+app.post("/settings/sessions/sign-out-others", requireAuth, (req, res) => {
+    db.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?")
+        .run(req.currentUser.id, req.sessionTokenHash);
+    res.redirect("/settings/sessions?signedOut=1");
+});
+
+const VERIFICATION_ERROR_MESSAGES = {
+    limit: "Too many verification emails have been requested. Please wait a few minutes and try again.",
+    config: "Email delivery is not configured yet. Please try again later.",
+    send: "The verification email could not be sent. Please try again later."
+};
+
 function profilePageLocals(req, overrides = {}) {
     return {
         pageTitle: "Profile",
@@ -1336,9 +2170,16 @@ function profilePageLocals(req, overrides = {}) {
         passwordSaved: req.query.password === "1",
         pictureSaved: req.query.picture === "1",
         pictureRemoved: req.query.pictureRemoved === "1",
+        verified: req.query.verified === "1",
+        verificationSent: req.query.verificationSent === "1",
+        verificationError: VERIFICATION_ERROR_MESSAGES[req.query.verificationError] || "",
+        emailPending: req.query.emailPending === "1",
+        emailVerified: req.currentUser.emailVerified,
+        pendingEmail: getPendingEmail(req.currentUser.id),
         profileError: "",
         passwordError: "",
         pictureError: "",
+        deleteError: "",
         username: req.currentUser.username,
         email: req.currentUser.email,
         ...overrides
@@ -1368,11 +2209,18 @@ app.post("/profile", requireAuth, async (req, res) => {
         return renderProfileError("Enter a valid email address.");
     }
 
+    const attemptLimit = passwordCheckLimit(req);
+    if (attemptLimit.limited) {
+        res.set("Retry-After", String(attemptLimit.retryAfter));
+        return renderProfileError("Too many incorrect password attempts. Please wait a few minutes and try again.", 429);
+    }
     const user = db.prepare("SELECT password_salt, password_hash FROM users WHERE id = ?")
         .get(req.currentUser.id);
     if (!await passwordMatches(currentPassword, user)) {
+        recordPasswordFailure(req);
         return renderProfileError("Your current password is incorrect.", 401);
     }
+    clearPasswordFailures(req);
 
     const existing = db.prepare(`
         SELECT id FROM users
@@ -1380,9 +2228,72 @@ app.post("/profile", requireAuth, async (req, res) => {
     `).get(username, email, req.currentUser.id);
     if (existing) return renderProfileError("That username or email is already in use.", 409);
 
-    db.prepare("UPDATE users SET username = ?, email = ? WHERE id = ?")
-        .run(username, email, req.currentUser.id);
-    res.redirect("/profile?saved=1");
+    if (email === req.currentUser.email.toLocaleLowerCase()) {
+        db.prepare("UPDATE users SET username = ? WHERE id = ?")
+            .run(username, req.currentUser.id);
+        return res.redirect("/profile?saved=1");
+    }
+
+    let mailer;
+    try {
+        mailer = getSmtpMailer();
+    } catch (error) {
+        console.error("Email change verification configuration is invalid:", error.message);
+        return renderProfileError("Email delivery is not configured correctly, so your email address cannot be changed.", 503);
+    }
+    if (!mailer) {
+        return renderProfileError("Email delivery is not configured yet, so your email address cannot be changed.", 503);
+    }
+
+    const emailLimit = rateLimitStatus(
+        "profile-email", String(req.currentUser.id), PROFILE_EMAIL_RATE_WINDOW_MS, PROFILE_EMAIL_MAX
+    );
+    if (emailLimit.limited) {
+        res.set("Retry-After", String(emailLimit.retryAfter));
+        return renderProfileError("Too many email change requests. Please wait and try again.", 429);
+    }
+    recordRateLimit("profile-email", String(req.currentUser.id));
+    const verifyToken = createEmailVerificationToken(req.currentUser.id, email, "change");
+    try {
+        await sendVerificationEmail(mailer, { email, username, token: verifyToken, purpose: "change" });
+    } catch (error) {
+        db.prepare("DELETE FROM email_verification_tokens WHERE user_id = ?").run(req.currentUser.id);
+        console.error("Email change verification delivery failed:", error.message);
+        return renderProfileError("The confirmation email could not be sent. Please try again later.", 502);
+    }
+    db.prepare("UPDATE users SET username = ? WHERE id = ?")
+        .run(username, req.currentUser.id);
+    res.redirect("/profile?emailPending=1");
+});
+
+app.post("/profile/delete", requireAuth, async (req, res) => {
+    const currentPassword = typeof req.body.currentPassword === "string" ? req.body.currentPassword : "";
+    const confirmed = req.body.confirmDelete === "on" || req.body.confirmDelete === "1";
+    const renderDeleteError = (message, status = 400) => res.status(status).render("profile", profilePageLocals(req, {
+        saved: false,
+        passwordSaved: false,
+        deleteError: message
+    }));
+
+    if (!confirmed) {
+        return renderDeleteError("Tick the box to confirm that you want to delete your account.");
+    }
+    const attemptLimit = passwordCheckLimit(req);
+    if (attemptLimit.limited) {
+        res.set("Retry-After", String(attemptLimit.retryAfter));
+        return renderDeleteError("Too many incorrect password attempts. Please wait a few minutes and try again.", 429);
+    }
+    const user = db.prepare("SELECT password_salt, password_hash FROM users WHERE id = ?")
+        .get(req.currentUser.id);
+    if (!await passwordMatches(currentPassword, user)) {
+        recordPasswordFailure(req);
+        return renderDeleteError("Your current password is incorrect.", 401);
+    }
+    clearPasswordFailures(req);
+
+    db.prepare("DELETE FROM users WHERE id = ?").run(req.currentUser.id);
+    appendCookie(res, SESSION_COOKIE, "", { httpOnly: true, maxAge: 0 });
+    res.redirect("/login?deleted=1");
 });
 
 app.get("/profile/picture", requireAuth, (req, res) => {
@@ -1397,13 +2308,20 @@ app.get("/profile/picture", requireAuth, (req, res) => {
 });
 
 app.post("/profile/picture", requireAuth, (req, res, next) => {
+    const uploadLimit = rateLimitStatus(
+        "picture-upload", String(req.currentUser.id), PICTURE_UPLOAD_RATE_WINDOW_MS, PICTURE_UPLOAD_MAX
+    );
+    if (uploadLimit.limited) {
+        res.set("Retry-After", String(uploadLimit.retryAfter));
+        return res.status(429).render("profile", profilePageLocals(req, {
+            pictureError: "Too many picture uploads. Please wait a few minutes and try again."
+        }));
+    }
     profilePictureUpload(req, res, (error) => {
         if (!validCsrfToken(req)) {
-            return res.status(403).render("error", {
-                pageTitle: "Request could not be verified",
-                message: "Refresh the page and try again."
-            });
+            return rejectCsrf(res);
         }
+        recordRateLimit("picture-upload", String(req.currentUser.id));
         if (error) {
             const message = error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE"
                 ? "Profile pictures must be 2 MB or smaller."
@@ -1459,11 +2377,18 @@ app.post("/profile/password", requireAuth, async (req, res) => {
         email: req.currentUser.email
     }));
 
+    const attemptLimit = passwordCheckLimit(req);
+    if (attemptLimit.limited) {
+        res.set("Retry-After", String(attemptLimit.retryAfter));
+        return renderPasswordError("Too many incorrect password attempts. Please wait a few minutes and try again.", 429);
+    }
     const user = db.prepare("SELECT password_salt, password_hash FROM users WHERE id = ?")
         .get(req.currentUser.id);
     if (!await passwordMatches(currentPassword, user)) {
+        recordPasswordFailure(req);
         return renderPasswordError("Your current password is incorrect.", 401);
     }
+    clearPasswordFailures(req);
     if (password.length < 8 || password.length > 128) {
         return renderPasswordError("Your new password must be between 8 and 128 characters.");
     }
@@ -1474,10 +2399,16 @@ app.post("/profile/password", requireAuth, async (req, res) => {
         .run(salt, hash, req.currentUser.id);
     db.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?")
         .run(req.currentUser.id, req.sessionTokenHash);
+    await sendSecurityNotice({
+        to: req.currentUser.email,
+        username: req.currentUser.username,
+        subject: "Your MangaVerse password was changed",
+        lines: ["Your MangaVerse password was changed. All other signed-in devices were signed out."]
+    });
     res.redirect("/profile?password=1");
 });
 
-app.get("/title/:id", async (req, res) => {
+app.get("/title/:id", publicPageLimit, async (req, res) => {
     if (!validId(req.params.id)) {
         return res.status(404).render("error", {
             pageTitle: "Title not found",
@@ -1489,7 +2420,7 @@ app.get("/title/:id", async (req, res) => {
         const params = new URLSearchParams();
         params.set("includes[]", "cover_art");
         const [titleResponse, chapters] = await Promise.all([
-            api.get(`/manga/${req.params.id}`, { params }),
+            apiGet(`/manga/${req.params.id}`, { params }),
             findChapters(req.params.id)
         ]);
         const manga = toManga(titleResponse.data.data);
@@ -1503,7 +2434,7 @@ app.get("/title/:id", async (req, res) => {
                 group: getChapterGroup(chapter),
                 volume: chapter.attributes?.volume || "",
                 published: chapter.attributes?.publishAt,
-                externalUrl: chapter.attributes?.externalUrl
+                externalUrl: safeExternalUrl(chapter.attributes?.externalUrl)
             }))
         });
     } catch (error) {
@@ -1511,7 +2442,7 @@ app.get("/title/:id", async (req, res) => {
     }
 });
 
-app.get("/read/:id", async (req, res) => {
+app.get("/read/:id", publicPageLimit, async (req, res) => {
     if (!validId(req.params.id)) {
         return res.status(404).render("error", {
             pageTitle: "Chapter not found",
@@ -1524,8 +2455,8 @@ app.get("/read/:id", async (req, res) => {
         chapterParams.append("includes[]", "manga");
         chapterParams.append("includes[]", "scanlation_group");
         const [chapterResponse, atHomeResponse] = await Promise.all([
-            api.get(`/chapter/${req.params.id}`, { params: chapterParams }),
-            api.get(`/at-home/server/${req.params.id}`)
+            apiGet(`/chapter/${req.params.id}`, { params: chapterParams, cacheTtl: 2 * 60 * 1000 }),
+            apiGet(`/at-home/server/${req.params.id}`, { cacheTtl: 2 * 60 * 1000 })
         ]);
         const chapter = chapterResponse.data.data;
         const atHome = atHomeResponse.data;
@@ -1546,7 +2477,7 @@ app.get("/read/:id", async (req, res) => {
                 mangaTitle: localizedText(mangaRelationship.attributes?.title) || "Manga",
                 mangaId,
                 chapterTitle: chapterLabel(chapter),
-                externalUrl: chapter.attributes?.externalUrl || "",
+                externalUrl: safeExternalUrl(chapter.attributes?.externalUrl),
                 alternatives: chapters
                     .filter((item) => item.id !== chapter.id)
                     .slice(-10)
@@ -1591,7 +2522,7 @@ app.get("/notifications", requireAuth, (req, res) => {
     res.render("notifications", { pageTitle: "Notifications" });
 });
 
-app.get("/api/manga", async (req, res) => {
+app.get("/api/manga", publicApiLimit, async (req, res) => {
     const ids = (Array.isArray(req.query.ids) ? req.query.ids : [req.query.ids])
         .filter((id) => typeof id === "string" && validId(id))
         .slice(0, 100);
@@ -1607,7 +2538,7 @@ app.get("/api/manga", async (req, res) => {
         params.append("includes[]", "author");
         params.append("includes[]", "artist");
         ids.forEach((id) => params.append("ids[]", id));
-        const { data } = await api.get("/manga", { params });
+        const { data } = await apiGet("/manga", { params });
         return res.json({ manga: (data.data || []).map(toManga) });
     } catch (error) {
         console.error("MangaDex library lookup failed:", error.message);
@@ -1619,6 +2550,37 @@ app.use((req, res) => {
     res.status(404).render("error", {
         pageTitle: "Page not found",
         message: "We couldn't find that page."
+    });
+});
+
+app.use((error, req, res, next) => {
+    if (res.headersSent) return next(error);
+    const tooLarge = error.type === "entity.too.large" || error.status === 413;
+    const badRequest = tooLarge || error.type === "entity.parse.failed";
+    if (badRequest) {
+        console.warn("Rejected request body:", error.type || error.message);
+    } else {
+        console.error("Unhandled request error:", error.message);
+    }
+    if (req.path.startsWith("/api/")) {
+        return res.status(badRequest ? 400 : 500).json({ error: "The request could not be processed." });
+    }
+    applyBaseLocals(res);
+    if (tooLarge) {
+        return res.status(413).render("error", {
+            pageTitle: "Request too large",
+            message: "That request is too large. Go back and try again with smaller input."
+        });
+    }
+    if (badRequest) {
+        return res.status(400).render("error", {
+            pageTitle: "Request could not be read",
+            message: "That request could not be read. Go back and try again."
+        });
+    }
+    res.status(500).render("error", {
+        pageTitle: "Something went wrong",
+        message: "Something went wrong on our side. Please try again."
     });
 });
 
